@@ -1,0 +1,137 @@
+name: Coverage Baseline Pilot
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/coverage-baseline.yml'
+      - 'scripts/coverage_source_manifest.py'
+      - 'scripts/export_php_branch_coverage.php'
+      - 'tests/fixtures/php_branch_coverage/**'
+      - '.gitmodules'
+      - 'gql-ddd-inventory'
+      - 'inventory-python-sidecar'
+      - 'js-ddd-inventory'
+      - 'php-ddd-inventory'
+      - 'python-ddd-inventory'
+      - 'react-ddd-inventory-client'
+
+permissions:
+  contents: read
+
+jobs:
+  php-branch-coverage:
+    name: PHP branch coverage pilot
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          coverage: xdebug
+          extensions: mbstring, xml, intl, pdo, pdo_sqlite, sqlite3, curl
+          tools: composer
+
+      - name: Inventory pinned runtime source
+        run: python scripts/coverage_source_manifest.py --output coverage-baseline/source-manifest.json
+
+      - name: Install PHPUnit
+        working-directory: php-ddd-inventory
+        run: composer install --no-interaction --prefer-dist --no-scripts --optimize-autoloader
+
+      - name: Verify branch instrumentation on a fixture
+        env:
+          XDEBUG_MODE: coverage
+        run: |
+          fixture=tests/fixtures/php_branch_coverage
+          for mode in partial complete; do
+            args=()
+            if [[ "$mode" == partial ]]; then
+              args+=(--filter testFirstOutcome)
+            fi
+            php -d memory_limit=1536M php-ddd-inventory/vendor/bin/phpunit --configuration "$fixture/phpunit.xml" \
+              --coverage-php "$RUNNER_TEMP/fixture-$mode.php" "${args[@]}" "$fixture/BranchCoverageFixtureTest.php"
+            php scripts/export_php_branch_coverage.php php-ddd-inventory/vendor/autoload.php "$fixture" \
+              "$(git rev-parse HEAD)" "$RUNNER_TEMP/fixture-$mode.php" "coverage-baseline/fixture-$mode.json"
+          done
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          def report(mode):
+              return json.loads(Path(f"coverage-baseline/fixture-{mode}.json").read_text())
+
+          partial = report("partial")["files"]["src/choose_value.php"]
+          complete = report("complete")["files"]["src/choose_value.php"]
+          assert partial["lines"]["covered"] == partial["lines"]["total"] > 0
+          assert 0 < partial["branches"]["covered"] < partial["branches"]["total"]
+          assert partial["branches"]["missing"]
+          assert complete["branches"]["covered"] == partial["branches"]["total"] == complete["branches"]["total"]
+          assert not complete["branches"]["missing"]
+          PY
+
+      - name: Run pinned PHPUnit suite with branch coverage
+        working-directory: php-ddd-inventory
+        env:
+          XDEBUG_MODE: coverage
+        run: |
+          pin="$(git -C .. rev-parse HEAD:php-ddd-inventory)"
+          test "$(git rev-parse HEAD)" = "$pin"
+          php -d memory_limit=1536M vendor/bin/phpunit --do-not-cache-result --exclude-group integration --fail-on-skipped \
+            --path-coverage --coverage-php "$RUNNER_TEMP/php-unit.raw.php" \
+            --log-junit ../coverage-baseline/php-unit.junit.xml
+          php -d memory_limit=1536M ../scripts/export_php_branch_coverage.php vendor/autoload.php . \
+            "$pin" "$RUNNER_TEMP/php-unit.raw.php" ../coverage-baseline/php-unit.json
+
+      - name: Verify report revision and scope
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          output = Path("coverage-baseline")
+          manifest = json.loads((output / "source-manifest.json").read_text())
+          scope = manifest["submodules"]["php-ddd-inventory"]
+          report = json.loads((output / "php-unit.json").read_text())
+          assert report["revision"] == scope["revision"]
+          assert report["format"] == scope["report_format"]
+          expected = set(scope["files"])
+          measured = set(report["files"])
+          root = scope["source_root"] + "/"
+          assert measured == {file for file in expected if file.startswith(root)}, "PHPUnit source filter drift"
+
+          totals = report["totals"]
+          lines, branches = totals["lines"], totals["branches"]
+          summary = [
+              "### PHP unit coverage pilot",
+              "",
+              f"- Executable lines covered: {lines['covered']}/{lines['total']}",
+              f"- Observed Xdebug branch blocks covered: {branches['covered']}/{branches['total']}",
+              f"- Files with branch data: {totals['files_with_branch_data']}/{len(expected)} runtime PHP files",
+              "",
+              "Runtime entrypoints outside the unit suite's source filter",
+              "",
+              *[f"- `{file}`" for file in sorted(expected - measured)],
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
+              file.write("\n".join(summary) + "\n")
+          PY
+
+      - name: Upload baseline reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-baseline-pilot
+          path: coverage-baseline/
+          if-no-files-found: error
+          retention-days: 14
