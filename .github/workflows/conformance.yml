@@ -1,10 +1,14 @@
 name: Conformance Suite
 
 on:
+  workflow_dispatch:
   push:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -218,11 +222,47 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -r tests/conformance/requirements.txt
-      - run: python -m pytest tests/harness -q --tb=short
+      - run: python -m pytest tests/harness --ignore=tests/harness/test_canonical_schema.py --ignore=tests/harness/test_canonical_import.py -q --tb=short
+
+  database-contracts:
+    name: Database contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: schema_test
+          POSTGRES_PASSWORD: schema_test
+          POSTGRES_DB: schema_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U schema_test -d schema_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      CANONICAL_SCHEMA_TEST_DATABASE_URL: postgresql://schema_test:schema_test@127.0.0.1:5432/schema_test
+      CONFORMANCE_LEDGER_DATABASE_URL: postgresql://schema_test:schema_test@127.0.0.1:5432/schema_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r database/requirements.txt pytest pytest-asyncio
+      - name: Verify canonical schema, import, and cross-backend ledger compatibility
+        run: python -m pytest tests/harness/test_canonical_schema.py tests/harness/test_canonical_import.py tests/database/test_shared_ledger_compat.py -q --tb=short --junitxml=database-results.xml
+      - name: Upload database contract results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: database-contract-results
+          path: database-results.xml
+          if-no-files-found: error
 
   conformance-tests:
     name: Conformance Tests
-    needs: [lint-schemas, syntax-check, unit-tests, harness-tests]
+    needs: [lint-schemas, syntax-check, unit-tests, harness-tests, database-contracts]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
