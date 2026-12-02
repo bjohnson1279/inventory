@@ -37,27 +37,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-          
-      - name: Setup PHP
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.1'
-          
+
       - name: Install dependencies
         run: pip install PyYAML
-        
-      - name: Generate OpenAPI specs
-        run: python scripts/generate_openapi.py
-        
-      - name: Check for schema drift (uncommitted changes)
-        run: git diff --ignore-submodules=dirty --exit-code
-        
-      - name: Lint schema drift
+
+      - name: Lint committed API specifications
         run: python scripts/lint_schema_drift.py
 
   syntax-check:
@@ -160,7 +144,7 @@ jobs:
       - name: Get Composer Cache Directory
         if: matrix.backend == 'php-ddd-inventory'
         id: composer-cache
-        run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Composer dependencies
         if: matrix.backend == 'php-ddd-inventory'

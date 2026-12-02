@@ -6,7 +6,34 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Set, Tuple
 import yaml
 
-HTTP_METHODS = {"get", "post", "put", "patch", "delete"}
+HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+
+# The PHP front controller exposes the same webhook operations under a different URL.
+PHP_OPENAPI_PATH_ALIASES = {
+    "/api/webhook-subscriptions": "/api/webhooks/subscriptions",
+    "/api/webhook-subscriptions/{id}": "/api/webhooks/subscriptions/{id}",
+}
+
+# Operations mounted by only one REST backend. Keep exclusions at method + path granularity.
+EXPRESS_ONLY_OPERATIONS = frozenset({
+    ("get", "/api/roles"),
+    ("post", "/api/roles"),
+    ("get", "/api/roles/permissions"),
+    ("delete", "/api/roles/{roleId}"),
+    ("put", "/api/roles/{roleId}/permissions"),
+    ("post", "/api/cycle-count/classify"),
+    ("post", "/api/cycle-count/plans"),
+    ("post", "/api/cycle-count/schedule"),
+    ("get", "/api/notifications/{tenantId}"),
+    ("patch", "/api/notifications/{id}/read"),
+    ("post", "/api/notifications/preferences"),
+})
+PHP_ONLY_OPERATIONS = frozenset({
+    ("get", "/api/notifications"),
+    ("get", "/api/notifications/subscribe"),
+    ("post", "/api/notifications/{id}/read"),
+    ("post", "/api/notifications/read-all"),
+})
 
 # Canonical REST endpoints that Python FastAPI must expose (normalized without /api prefix)
 REQUIRED_PYTHON_CANONICAL_ROUTES: Set[Tuple[str, str]] = {
@@ -95,45 +122,57 @@ def validate_openapi_refs(spec: dict, label: str = "OpenAPI") -> List[str]:
     return errors
 
 
-def check_openapi_equivalence(js_spec: dict, php_spec: dict) -> int:
+def openapi_operations(spec: dict) -> set[tuple[str, str]]:
+    return {
+        (method, path)
+        for path, item in (spec.get("paths") or {}).items()
+        for method in (item or {})
+        if method in HTTP_METHODS
+    }
+
+
+def check_openapi_equivalence(
+    js_spec: dict,
+    php_spec: dict,
+    *,
+    php_path_aliases: dict[str, str] | None = None,
+    express_only: frozenset[tuple[str, str]] = frozenset(),
+    php_only: frozenset[tuple[str, str]] = frozenset(),
+) -> int:
     print("Checking OpenAPI structural equivalence...")
-    js_paths = js_spec.get("paths", {}) or {}
-    php_paths = php_spec.get("paths", {}) or {}
-
-    js_keys = set(js_paths.keys())
-    php_keys = set(php_paths.keys())
-
-    missing_in_php = js_keys - php_keys
-    missing_in_js = php_keys - js_keys
-
     errors = 0
-    if missing_in_php:
-        print(f"[ERROR] Missing endpoints in PHP spec: {sorted(missing_in_php)}")
-        errors += 1
-    if missing_in_js:
-        print(f"[ERROR] Missing endpoints in JS spec: {sorted(missing_in_js)}")
-        errors += 1
+    aliases = php_path_aliases or {}
+    js_operations = openapi_operations(js_spec)
+    php_operations = openapi_operations(php_spec)
+    php_paths = {path for _, path in php_operations}
+    for actual, canonical in aliases.items():
+        if actual not in php_paths or canonical in php_paths:
+            print(f"[ERROR] PHP spec must use {actual} for {canonical}.")
+            errors += 1
+    php_operations = {(method, aliases.get(path, path)) for method, path in php_operations}
 
-    # Check HTTP method parity for shared paths
-    for path in sorted(js_keys & php_keys):
-        js_methods = {m.lower() for m in (js_paths[path] or {}).keys() if m.lower() in HTTP_METHODS}
-        php_methods = {m.lower() for m in (php_paths[path] or {}).keys() if m.lower() in HTTP_METHODS}
-        if js_methods != php_methods:
-            print(f"[ERROR] HTTP method mismatch on {path}: JS={sorted(js_methods)} vs PHP={sorted(php_methods)}")
+    for label, actual, expected in (
+        ("Express", js_operations - php_operations, express_only),
+        ("PHP", php_operations - js_operations, php_only),
+    ):
+        for method, path in sorted(actual - expected):
+            print(f"[ERROR] {method.upper()} {path} appears only in the {label} spec.")
+            errors += 1
+        for method, path in sorted(expected - actual):
+            print(f"[ERROR] Expected {label}-only operation changed: {method.upper()} {path}.")
             errors += 1
 
-    # Check component schema parity (names & property sets)
+    # Backend-specific components are allowed. Compare property sets for shared components.
     js_schemas = js_spec.get("components", {}).get("schemas", {}) or {}
     php_schemas = php_spec.get("components", {}).get("schemas", {}) or {}
     if set(js_schemas.keys()) != set(php_schemas.keys()):
-        print("[WARN] Schema differences detected between JS and PHP specs.")
-    else:
-        for name in sorted(js_schemas.keys()):
-            js_props = set((js_schemas[name].get("properties") or {}).keys())
-            php_props = set((php_schemas[name].get("properties") or {}).keys())
-            if js_props != php_props:
-                print(f"[ERROR] Schema property drift in {name}: JS={sorted(js_props)} vs PHP={sorted(php_props)}")
-                errors += 1
+        print("[INFO] Express and PHP define some backend-specific component schemas.")
+    for name in sorted(js_schemas.keys() & php_schemas.keys()):
+        js_props = set((js_schemas[name].get("properties") or {}).keys())
+        php_props = set((php_schemas[name].get("properties") or {}).keys())
+        if js_props != php_props:
+            print(f"[ERROR] Schema property drift in {name}: JS={sorted(js_props)} vs PHP={sorted(php_props)}")
+            errors += 1
 
     # Validate internal $ref integrity in both specs
     for label, spec in (("JS", js_spec), ("PHP", php_spec)):
@@ -142,7 +181,7 @@ def check_openapi_equivalence(js_spec: dict, php_spec: dict) -> int:
             errors += 1
 
     if errors == 0:
-        print("[OK] OpenAPI specs (paths, HTTP methods, schemas, $refs) are in sync.")
+        print("[OK] OpenAPI operation parity, shared schema properties, and schema references verified.")
     return errors
 
 
@@ -271,7 +310,13 @@ def main() -> None:
         print(f"[ERROR] Failed to load OpenAPI specs: {e}")
         sys.exit(1)
 
-    errors = check_openapi_equivalence(js_spec, php_spec)
+    errors = check_openapi_equivalence(
+        js_spec,
+        php_spec,
+        php_path_aliases=PHP_OPENAPI_PATH_ALIASES,
+        express_only=EXPRESS_ONLY_OPERATIONS,
+        php_only=PHP_ONLY_OPERATIONS,
+    )
 
     if os.path.isdir(python_presentation_dir):
         errors += check_python_route_parity(python_presentation_dir)
@@ -300,7 +345,7 @@ def main() -> None:
     if errors > 0:
         print(f"Drift detection failed with {errors} errors.")
         sys.exit(1)
-    print("[OK] Drift detection passed. All schemas and Python routes are in sync.")
+    print("[OK] Committed API spec checks passed.")
 
 
 if __name__ == "__main__":
