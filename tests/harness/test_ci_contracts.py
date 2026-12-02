@@ -56,6 +56,20 @@ def test_database_contracts_run_with_real_service_urls_and_block_conformance():
     assert 'database-contracts' in jobs['conformance-tests']['needs']
 
 
+def test_schema_lint_checks_committed_specs_without_regenerating_them():
+    jobs = workflow('.github/workflows/conformance.yml')['jobs']
+    lint = jobs['lint-schemas']
+    assert lint['name'] == 'Lint Schemas'
+    assert 'lint-schemas' in jobs['conformance-tests']['needs']
+
+    steps = lint['steps']
+    assert steps[0]['uses'].startswith('actions/checkout@')
+    assert steps[0]['with']['submodules'] == 'recursive'
+    commands = [step['run'] for step in steps if 'run' in step]
+    assert 'python scripts/lint_schema_drift.py' in commands
+    assert all('generate_openapi.py' not in command for command in commands)
+
+
 def test_bot_workflows_queue_merges_and_do_not_swallow_security_failures():
     for repo in CHECKS:
         path = ROOT if repo == 'inventory' else ROOT / repo
