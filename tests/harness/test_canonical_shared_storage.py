@@ -283,3 +283,211 @@ echo json_encode([
         with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
             admin.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
             admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(app_role)))
+
+
+@pytest.mark.asyncio
+async def test_slices2_and_3_journals_and_outbox_cross_backend_under_forced_rls():
+    admin_dsn = os.getenv('CANONICAL_SCHEMA_TEST_DATABASE_URL')
+    if not admin_dsn:
+        pytest.skip('Set CANONICAL_SCHEMA_TEST_DATABASE_URL for PostgreSQL shared-storage tests')
+
+    if not (PYTHON_REPO / 'src/infrastructure/canonical/journals_outbox_repository.py').exists():
+        pytest.skip('python-ddd-inventory canonical journals/outbox repository not checked out')
+
+    suffix = uuid.uuid4().hex[:12]
+    schema = f'canonical_jo_{suffix}'
+    app_role = f'canonical_jo_app_{suffix}'
+    app_pass = f'pass_{suffix}'
+
+    with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+        with admin.transaction():
+            run(admin, 'apply', schema)
+        admin.execute(
+            sql.SQL('CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS').format(
+                sql.Identifier(app_role),
+                sql.Literal(app_pass),
+            )
+        )
+        admin.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(app_role)))
+        admin.execute(
+            sql.SQL('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}').format(
+                sql.Identifier(schema),
+                sql.Identifier(app_role),
+            )
+        )
+
+    app_dsn = _replace_dsn_credentials(admin_dsn, app_role, app_pass)
+
+    try:
+        # 1. Python: seed tenants, post balanced journal #1, append outbox event seq=1
+        sys.path.insert(0, str(PYTHON_REPO))
+        try:
+            from sqlalchemy.ext.asyncio import create_async_engine
+            from src.infrastructure.canonical.catalog_stock_repository import CanonicalCatalogStockRepository
+            from src.infrastructure.canonical.journals_outbox_repository import CanonicalJournalsOutboxRepository
+        finally:
+            if sys.path and sys.path[0] == str(PYTHON_REPO):
+                sys.path.pop(0)
+
+        engine = create_async_engine(_to_asyncpg_dsn(app_dsn))
+        try:
+            stock_repo = CanonicalCatalogStockRepository(engine, schema=schema)
+            await stock_repo.ensure_tenant_and_location('tenant-alpha', 'Alpha Co', 'loc-1', 'Main')
+            await stock_repo.ensure_tenant_and_location('tenant-beta', 'Beta Co', 'loc-1', 'Beta')
+
+            py_jo = CanonicalJournalsOutboxRepository(engine, schema=schema)
+            j1 = await py_jo.post_journal(
+                tenant_id='tenant-alpha',
+                journal_id='j-py-1',
+                entry_date='2026-12-03',
+                description='Initial sale',
+                accounting_method='ACCRUAL',
+                currency='USD',
+                actor_id='actor-py',
+                kind='MANUAL',
+                source_id='src-py-1',
+                lines=[
+                    {'account_code': '1000', 'account_name': 'Cash', 'account_category': 'ASSET', 'side': 'DEBIT', 'amount_cents': 2500},
+                    {'account_code': '4000', 'account_name': 'Revenue', 'account_category': 'REVENUE', 'side': 'CREDIT', 'amount_cents': 2500},
+                ],
+            )
+            assert j1.status == 'POSTED' and j1.number == 1 and len(j1.lines) == 2
+            assert await py_jo.get_journal('tenant-beta', 'j-py-1') is None
+
+            ev1 = await py_jo.append_outbox_event(
+                tenant_id='tenant-alpha',
+                stream_id='orders',
+                aggregate_type='Journal',
+                aggregate_id='j-py-1',
+                event_type='JournalPosted',
+                payload={'journalId': 'j-py-1', 'amountCents': 2500},
+                event_id='ev-py-1',
+            )
+            assert ev1.sequence == 1 and ev1.status == 'PENDING'
+        finally:
+            await engine.dispose()
+
+        # 2. Express: read j-py-1, replay idempotent sourceId, reverse into #2, append outbox seq=2, lease & publish ev-py-1
+        express_script = r"""
+import { Pool } from 'pg';
+import { CanonicalJournalsOutboxRepository } from './src/infrastructure/canonical/CanonicalJournalsOutboxRepository';
+(async () => {
+  const pool = new Pool({ connectionString: process.env.APP_DSN });
+  const repo = new CanonicalJournalsOutboxRepository(pool, process.env.CANONICAL_SCHEMA);
+  try {
+    const readJ1 = await repo.getJournal('tenant-alpha', 'j-py-1');
+    const replay = await repo.postJournal({
+      tenantId: 'tenant-alpha', journalId: 'j-py-1-dup', entryDate: '2026-12-03', description: 'Dup',
+      accountingMethod: 'ACCRUAL', currency: 'USD', actorId: 'actor-exp', kind: 'MANUAL', sourceId: 'src-py-1',
+      lines: [
+        { accountCode: '1000', accountName: 'Cash', accountCategory: 'ASSET', side: 'DEBIT', amountCents: 2500 },
+        { accountCode: '4000', accountName: 'Revenue', accountCategory: 'REVENUE', side: 'CREDIT', amountCents: 2500 },
+      ],
+    });
+    const rev = await repo.reverseJournal({
+      tenantId: 'tenant-alpha', originalJournalId: 'j-py-1', reversalId: 'j-exp-rev-1',
+      entryDate: '2026-12-03', actorId: 'actor-exp',
+    });
+    const betaJ = await repo.getJournal('tenant-beta', 'j-py-1');
+
+    const ev2 = await repo.appendOutboxEvent({
+      tenantId: 'tenant-alpha', streamId: 'orders', aggregateType: 'Journal', aggregateId: 'j-exp-rev-1',
+      eventType: 'JournalReversed', payload: { reversalOf: 'j-py-1' }, eventId: 'ev-exp-2',
+    });
+    const leased = await repo.leaseNextOutboxEvent('tenant-alpha', 'tok-exp');
+    const badPub = await repo.markOutboxPublished('tenant-alpha', 'ev-py-1', 'wrong-tok');
+    const okPub = await repo.markOutboxPublished('tenant-alpha', 'ev-py-1', 'tok-exp');
+    console.log(JSON.stringify({ readJ1, replay, rev, betaJ, ev2, leased, badPub, okPub }));
+  } finally {
+    await pool.end();
+  }
+})();
+"""
+        exp_out = _run_node_ts(EXPRESS_REPO, express_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        assert exp_out['readJ1']['number'] == 1
+        assert exp_out['replay']['id'] == 'j-py-1'
+        assert exp_out['rev']['number'] == 2 and exp_out['rev']['reversalOf'] == 'j-py-1'
+        assert exp_out['betaJ'] is None
+        assert exp_out['ev2']['sequence'] == 2
+        assert exp_out['leased']['id'] == 'ev-py-1' and exp_out['leased']['status'] == 'INFLIGHT'
+        assert exp_out['badPub'] is False and exp_out['okPub'] is True
+
+        # 3. GraphQL: read reversal #2, post journal #3, lease ev-exp-2
+        gql_script = r"""
+import { Pool } from 'pg';
+import { CanonicalJournalsOutboxRepository } from './src/infrastructure/canonical/CanonicalJournalsOutboxRepository';
+(async () => {
+  const pool = new Pool({ connectionString: process.env.APP_DSN });
+  const repo = new CanonicalJournalsOutboxRepository(pool, process.env.CANONICAL_SCHEMA);
+  try {
+    const rev = await repo.getJournal('tenant-alpha', 'j-exp-rev-1');
+    const j3 = await repo.postJournal({
+      tenantId: 'tenant-alpha', journalId: 'j-gql-3', entryDate: '2026-12-03', description: 'Restock entry',
+      accountingMethod: 'CASH', currency: 'USD', actorId: 'actor-gql', kind: 'INVENTORY',
+      lines: [
+        { accountCode: '1400', accountName: 'Inventory', accountCategory: 'ASSET', side: 'DEBIT', amountCents: 1200 },
+        { accountCode: '1000', accountName: 'Cash', accountCategory: 'ASSET', side: 'CREDIT', amountCents: 1200 },
+      ],
+    });
+    const leased = await repo.leaseNextOutboxEvent('tenant-alpha', 'tok-gql');
+    console.log(JSON.stringify({ rev, j3, leased }));
+  } finally {
+    await pool.end();
+  }
+})();
+"""
+        gql_out = _run_node_ts(GQL_REPO, gql_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        assert gql_out['rev']['reversalOf'] == 'j-py-1'
+        assert gql_out['j3']['number'] == 3 and gql_out['j3']['status'] == 'POSTED'
+        assert gql_out['leased']['id'] == 'ev-exp-2' and gql_out['leased']['sequence'] == 2
+
+        # 4. PHP: read j-gql-3, prove PostgreSQL immutability trigger rejects UPDATE on posted journal,
+        #         verify fenced publish of ev-exp-2, and verify tenant-beta isolation
+        pdo_dsn, pdo_user, pdo_pass = _to_pdo_dsn(app_dsn)
+        php_code = r"""
+require 'vendor/autoload.php';
+use InventoryApp\Infrastructure\Canonical\CanonicalJournalsOutboxRepository;
+$pdo = new PDO(getenv('PDO_DSN'), getenv('PDO_USER'), getenv('PDO_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$schema = getenv('CANONICAL_SCHEMA');
+$repo = new CanonicalJournalsOutboxRepository($pdo, $schema);
+$j3 = $repo->getJournal('tenant-alpha', 'j-gql-3');
+$betaJ = $repo->getJournal('tenant-beta', 'j-gql-3');
+
+$immutabilityEnforced = false;
+$pdo->beginTransaction();
+$pdo->prepare("SELECT set_config('inventory.tenant_id', 'tenant-alpha', true)")->execute();
+try {
+    $pdo->exec("UPDATE \"{$schema}\".\"journals\" SET description = 'tampered' WHERE tenant_id = 'tenant-alpha' AND id = 'j-gql-3'");
+    $pdo->commit();
+} catch (PDOException $e) {
+    $pdo->rollBack();
+    $immutabilityEnforced = ($e->getCode() === '23514');
+}
+
+$wrongPub = $repo->markOutboxPublished('tenant-alpha', 'ev-exp-2', 'wrong-tok');
+$okPub = $repo->markOutboxPublished('tenant-alpha', 'ev-exp-2', 'tok-gql');
+$betaLease = $repo->leaseNextOutboxEvent('tenant-beta', 'tok-beta');
+echo json_encode([
+    'j3' => $j3,
+    'betaJ' => $betaJ,
+    'immutabilityEnforced' => $immutabilityEnforced,
+    'wrongPub' => $wrongPub,
+    'okPub' => $okPub,
+    'betaLease' => $betaLease,
+]) . "\n";
+"""
+        php_out = _run_php(
+            PHP_REPO,
+            php_code,
+            {'PDO_DSN': pdo_dsn, 'PDO_USER': pdo_user, 'PDO_PASS': pdo_pass, 'CANONICAL_SCHEMA': schema},
+        )
+        assert php_out['j3']['number'] == 3 and php_out['j3']['status'] == 'POSTED'
+        assert php_out['betaJ'] is None
+        assert php_out['immutabilityEnforced'] is True
+        assert php_out['wrongPub'] is False and php_out['okPub'] is True
+        assert php_out['betaLease'] is None
+
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+            admin.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(app_role)))
