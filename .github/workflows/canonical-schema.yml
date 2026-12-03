@@ -4,12 +4,12 @@ on:
   push:
     paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml']
   pull_request:
-    paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml']
+    paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml', 'python-ddd-inventory', 'js-ddd-inventory', 'gql-ddd-inventory', 'php-ddd-inventory']
 
 jobs:
   schema:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     services:
       postgres:
         image: postgres:16
@@ -25,8 +25,24 @@ jobs:
       CANONICAL_SCHEMA_TEST_DATABASE_URL: postgresql://schema_test:schema_test@127.0.0.1:5432/schema_test
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install -r database/requirements.txt pytest pytest-asyncio
-      - run: python -m pytest tests/harness/test_canonical_schema.py tests/harness/test_canonical_import.py -q
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_pgsql, mbstring
+      - name: Install Python dependencies
+        run: python -m pip install -r database/requirements.txt "sqlalchemy[asyncio]>=2.0.0" "asyncpg>=0.29.0" pytest pytest-asyncio
+      - name: Install Express, GraphQL, and PHP canonical dependencies
+        run: |
+          npm --prefix js-ddd-inventory install --no-audit --no-fund --ignore-scripts
+          npm --prefix gql-ddd-inventory install --no-audit --no-fund --ignore-scripts
+          composer --working-dir=php-ddd-inventory install --no-interaction --no-progress
+      - name: Run canonical schema, import, and 4-backend shared-storage tests
+        run: python -m pytest tests/harness/test_canonical_schema.py tests/harness/test_canonical_import.py tests/harness/test_canonical_shared_storage.py -v

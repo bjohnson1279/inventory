@@ -1,0 +1,285 @@
+"""Real PostgreSQL 16 cross-backend shared-storage integration test (Slice 1).
+
+Initializes a fresh canonical schema via ``scripts.canonical_schema``, creates a
+non-superuser ``NOBYPASSRLS`` runtime role, and proves that all four backends
+(Python, Express, GraphQL, PHP) interoperate on the exact same ``inventory``
+tables under forced PostgreSQL Row-Level Security:
+
+1. Python creates tenants/location/product/variant/barcode and receives +50 (v1).
+2. Express reads v1, dispatches -12.5 -> 37.5 (v2), replays idempotently, and
+   verifies cross-tenant isolation.
+3. GraphQL reads v2, rejects stale expectedVersion=1, receives +7.5 -> 45.0 (v3),
+   and verifies cross-tenant isolation.
+4. PHP reads v3, rejects insufficient stock (999), dispatches -5 -> 40.0 (v4),
+   lists all 4 movements summing to 40.0, and verifies cross-tenant isolation.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import uuid
+from decimal import Decimal
+from pathlib import Path
+from urllib.parse import urlparse, urlunparse
+
+import psycopg
+from psycopg import sql
+import pytest
+
+from scripts.canonical_schema import run
+
+ROOT = Path(__file__).resolve().parents[2]
+PYTHON_REPO = ROOT / 'python-ddd-inventory'
+EXPRESS_REPO = ROOT / 'js-ddd-inventory'
+GQL_REPO = ROOT / 'gql-ddd-inventory'
+PHP_REPO = ROOT / 'php-ddd-inventory'
+
+
+def _replace_dsn_credentials(dsn: str, user: str, password: str) -> str:
+    parsed = urlparse(dsn)
+    host = parsed.hostname or '127.0.0.1'
+    port = f':{parsed.port}' if parsed.port else ''
+    netloc = f'{user}:{password}@{host}{port}'
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
+def _to_asyncpg_dsn(dsn: str) -> str:
+    if dsn.startswith('postgresql://'):
+        return 'postgresql+asyncpg://' + dsn[len('postgresql://'):]
+    if dsn.startswith('postgres://'):
+        return 'postgresql+asyncpg://' + dsn[len('postgres://'):]
+    return dsn
+
+
+def _to_pdo_dsn(dsn: str) -> tuple[str, str, str]:
+    parsed = urlparse(dsn)
+    host = parsed.hostname or '127.0.0.1'
+    port = parsed.port or 5432
+    dbname = parsed.path.lstrip('/')
+    return f'pgsql:host={host};port={port};dbname={dbname}', parsed.username or '', parsed.password or ''
+
+
+def _run_node_ts(repo_dir: Path, script_ts: str, env: dict[str, str]) -> dict:
+    proc = subprocess.run(
+        ['npx', 'ts-node', '--transpile-only', '-e', script_ts],
+        cwd=str(repo_dir),
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, (
+        f'Node runner failed in {repo_dir.name} (rc={proc.returncode}):\n'
+        f'STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}'
+    )
+    lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    return json.loads(lines[-1])
+
+
+def _run_php(repo_dir: Path, php_code: str, env: dict[str, str]) -> dict:
+    proc = subprocess.run(
+        ['php', '-r', php_code],
+        cwd=str(repo_dir),
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, (
+        f'PHP runner failed in {repo_dir.name} (rc={proc.returncode}):\n'
+        f'STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}'
+    )
+    lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    return json.loads(lines[-1])
+
+
+@pytest.mark.asyncio
+async def test_slice1_cross_backend_shared_storage_under_forced_rls():
+    admin_dsn = os.getenv('CANONICAL_SCHEMA_TEST_DATABASE_URL')
+    if not admin_dsn:
+        pytest.skip('Set CANONICAL_SCHEMA_TEST_DATABASE_URL for PostgreSQL shared-storage tests')
+
+    if not (PYTHON_REPO / 'src/infrastructure/canonical/catalog_stock_repository.py').exists():
+        pytest.skip('python-ddd-inventory canonical repository not checked out')
+
+    suffix = uuid.uuid4().hex[:12]
+    schema = f'canonical_shared_{suffix}'
+    app_role = f'canonical_app_{suffix}'
+    app_pass = f'pass_{suffix}'
+
+    # 1. Install canonical schema & create a non-superuser NOBYPASSRLS role
+    with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+        with admin.transaction():
+            run(admin, 'apply', schema)
+        admin.execute(
+            sql.SQL('CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS').format(
+                sql.Identifier(app_role),
+                sql.Literal(app_pass),
+            )
+        )
+        admin.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(app_role)))
+        admin.execute(
+            sql.SQL('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}').format(
+                sql.Identifier(schema),
+                sql.Identifier(app_role),
+            )
+        )
+
+    app_dsn = _replace_dsn_credentials(admin_dsn, app_role, app_pass)
+
+    try:
+        # 2. Backend 1: Python — seed tenant, location, catalog, barcode, and receive +50 (v1)
+        sys.path.insert(0, str(PYTHON_REPO))
+        try:
+            from sqlalchemy.ext.asyncio import create_async_engine
+            from src.infrastructure.canonical.catalog_stock_repository import CanonicalCatalogStockRepository
+        finally:
+            if sys.path and sys.path[0] == str(PYTHON_REPO):
+                sys.path.pop(0)
+
+        engine = create_async_engine(_to_asyncpg_dsn(app_dsn))
+        try:
+            py_repo = CanonicalCatalogStockRepository(engine, schema=schema)
+            await py_repo.ensure_tenant_and_location('tenant-alpha', 'Alpha Co', 'loc-main', 'Main Warehouse')
+            await py_repo.ensure_tenant_and_location('tenant-beta', 'Beta Co', 'loc-main', 'Beta Warehouse')
+            await py_repo.upsert_product_and_variant(
+                tenant_id='tenant-alpha',
+                product_id='prod-1',
+                product_name='Shared Widget',
+                variant_id='var-1',
+                sku='SKU-SHARED-1',
+                variant_name='Standard',
+                price_cents=1999,
+                currency='USD',
+            )
+            await py_repo.assign_barcode('tenant-alpha', 'BC-SHARED-1', 'var-1', is_primary=True)
+
+            py_rec = await py_repo.receive_stock(
+                tenant_id='tenant-alpha',
+                variant_id='var-1',
+                location_id='loc-main',
+                quantity=Decimal('50'),
+                mutation_id='py-recv-1',
+                reason='initial_receipt',
+            )
+            assert py_rec.quantity == Decimal('50.000000')
+            assert py_rec.version == 1
+            assert await py_repo.get_stock_by_sku('tenant-beta', 'SKU-SHARED-1', 'loc-main') is None
+        finally:
+            await engine.dispose()
+
+        # 3. Backend 2: Express — read v1, dispatch -12.5 -> 37.5 (v2), replay idempotently, verify RLS
+        express_script = r"""
+import { Pool } from 'pg';
+import { CanonicalCatalogStockRepository } from './src/infrastructure/canonical/CanonicalCatalogStockRepository';
+(async () => {
+  const pool = new Pool({ connectionString: process.env.APP_DSN });
+  const repo = new CanonicalCatalogStockRepository(pool, process.env.CANONICAL_SCHEMA);
+  try {
+    const before = await repo.getStockBySku('tenant-alpha', 'SKU-SHARED-1', 'loc-main');
+    const after = await repo.dispatchStock({
+      tenantId: 'tenant-alpha', variantId: 'var-1', locationId: 'loc-main',
+      quantity: '12.5', mutationId: 'express-disp-1', reason: 'order_fulfillment', expectedVersion: 1,
+    });
+    const replay = await repo.dispatchStock({
+      tenantId: 'tenant-alpha', variantId: 'var-1', locationId: 'loc-main',
+      quantity: '12.5', mutationId: 'express-disp-1', reason: 'order_fulfillment',
+    });
+    const beta = await repo.getStockBySku('tenant-beta', 'SKU-SHARED-1', 'loc-main');
+    console.log(JSON.stringify({ before, after, replay, beta }));
+  } finally {
+    await pool.end();
+  }
+})();
+"""
+        express_out = _run_node_ts(EXPRESS_REPO, express_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        assert Decimal(express_out['before']['quantity']) == Decimal('50')
+        assert express_out['before']['version'] == 1
+        assert Decimal(express_out['after']['quantity']) == Decimal('37.5')
+        assert express_out['after']['version'] == 2
+        assert Decimal(express_out['replay']['quantity']) == Decimal('37.5')
+        assert express_out['replay']['version'] == 2
+        assert express_out['beta'] is None
+
+        # 4. Backend 3: GraphQL — read v2, reject stale version=1, receive +7.5 -> 45.0 (v3), verify RLS
+        gql_script = r"""
+import { Pool } from 'pg';
+import { CanonicalCatalogStockRepository, OptimisticConcurrencyError } from './src/infrastructure/canonical/CanonicalCatalogStockRepository';
+(async () => {
+  const pool = new Pool({ connectionString: process.env.APP_DSN });
+  const repo = new CanonicalCatalogStockRepository(pool, process.env.CANONICAL_SCHEMA);
+  try {
+    const before = await repo.getStockBySku('tenant-alpha', 'SKU-SHARED-1', 'loc-main');
+    let staleRejected = false;
+    try {
+      await repo.receiveStock({
+        tenantId: 'tenant-alpha', variantId: 'var-1', locationId: 'loc-main',
+        quantity: '1', mutationId: 'gql-stale-1', expectedVersion: 1,
+      });
+    } catch (e) {
+      staleRejected = e instanceof OptimisticConcurrencyError;
+    }
+    const after = await repo.receiveStock({
+      tenantId: 'tenant-alpha', variantId: 'var-1', locationId: 'loc-main',
+      quantity: '7.5', mutationId: 'gql-recv-1', reason: 'restock', expectedVersion: 2,
+    });
+    const beta = await repo.getStockBySku('tenant-beta', 'SKU-SHARED-1', 'loc-main');
+    console.log(JSON.stringify({ before, staleRejected, after, beta }));
+  } finally {
+    await pool.end();
+  }
+})();
+"""
+        gql_out = _run_node_ts(GQL_REPO, gql_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        assert Decimal(gql_out['before']['quantity']) == Decimal('37.5')
+        assert gql_out['staleRejected'] is True
+        assert Decimal(gql_out['after']['quantity']) == Decimal('45')
+        assert gql_out['after']['version'] == 3
+        assert gql_out['beta'] is None
+
+        # 5. Backend 4: PHP — read v3, reject insufficient stock (999), dispatch -5 -> 40.0 (v4), verify movements & RLS
+        pdo_dsn, pdo_user, pdo_pass = _to_pdo_dsn(app_dsn)
+        php_code = r"""
+require 'vendor/autoload.php';
+use InventoryApp\Infrastructure\Canonical\CanonicalCatalogStockRepository;
+use InventoryApp\Infrastructure\Canonical\InsufficientStockException;
+$pdo = new PDO(getenv('PDO_DSN'), getenv('PDO_USER'), getenv('PDO_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$repo = new CanonicalCatalogStockRepository($pdo, getenv('CANONICAL_SCHEMA'));
+$before = $repo->getStockBySku('tenant-alpha', 'SKU-SHARED-1', 'loc-main');
+$insufficientRejected = false;
+try {
+    $repo->dispatchStock('tenant-alpha', 'var-1', 'loc-main', 999, 'php-insuff-1', 'dispatch', 3);
+} catch (InsufficientStockException $e) {
+    $insufficientRejected = true;
+}
+$after = $repo->dispatchStock('tenant-alpha', 'var-1', 'loc-main', 5, 'php-disp-1', 'store_sale', 3);
+$movements = $repo->listMovements('tenant-alpha', 'var-1', 'loc-main');
+$beta = $repo->getStockBySku('tenant-beta', 'SKU-SHARED-1', 'loc-main');
+echo json_encode([
+    'before' => $before,
+    'insufficientRejected' => $insufficientRejected,
+    'after' => $after,
+    'movements' => $movements,
+    'beta' => $beta,
+]) . "\n";
+"""
+        php_out = _run_php(
+            PHP_REPO,
+            php_code,
+            {'PDO_DSN': pdo_dsn, 'PDO_USER': pdo_user, 'PDO_PASS': pdo_pass, 'CANONICAL_SCHEMA': schema},
+        )
+        assert Decimal(php_out['before']['quantity']) == Decimal('45')
+        assert php_out['insufficientRejected'] is True
+        assert Decimal(php_out['after']['quantity']) == Decimal('40')
+        assert php_out['after']['version'] == 4
+        assert php_out['beta'] is None
+        assert len(php_out['movements']) == 4
+        total_delta = sum(Decimal(str(m['quantity_delta'])) for m in php_out['movements'])
+        assert total_delta == Decimal('40')
+
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+            admin.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(app_role)))
