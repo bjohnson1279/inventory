@@ -1,7 +1,7 @@
 # Canonical database contract
 
 The parent repository owns the canonical PostgreSQL DDL in `migrations/`.
-The latest contract is **0003**. The SQL files are the physical source of truth;
+The latest contract is **0004**. The SQL files are the physical source of truth;
 backend ORM models must eventually map to these tables and columns explicitly.
 
 It creates the dedicated **`inventory`** schema alongside the existing `public`
@@ -72,7 +72,7 @@ in an environment must target the same agreed namespace.
 
 ## Migration authoring and recovery
 
-1. Never edit an applied migration. Add the next contiguous `0004_name.sql` file.
+1. Never edit an applied migration. Add the next contiguous `0005_name.sql` file.
    Keep identifiers unqualified so the runner can install/check isolated schemas.
    Do not reference or mutate `public`/legacy tables in foundation DDL.
 2. Keep changes transactional: no `CONCURRENTLY`, explicit transaction control,
