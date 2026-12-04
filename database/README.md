@@ -104,13 +104,20 @@ against separate backend databases remain a separate behavioral check.
 
 ## Import existing shared data
 
-`scripts/import_canonical_data.py` currently imports the **shared PHP/TS layout**
-in the same PostgreSQL database: tenants, roles, permission definitions and
-assignments, users/memberships, locations, products/variants, barcodes and stock
-balances. It supports the inspected local layout, including string/UUID IDs,
-PHP permission strings and TS permission IDs. It is not an importer for Python's
-separate catalog, accounting history, or asynchronous delivery history yet.
-Any populated unsupported table blocks the **entire** import. Empty tables are
+`scripts/import_canonical_data.py` imports the **shared PHP/TS layout**
+in the same PostgreSQL database: by default it imports identity, catalog, and stock
+(`tenants`, `roles`, `permissions`, `users`, `user_roles`, `role_permissions`, `locations`,
+`products`, `variants`, `barcodes`, `stock`), and fails closed if other populated tables exist.
+Manifests can explicitly opt into additional slices via `"include_slices"`:
+- `"journals"` — imports `journals` and `journal_lines` (inserting posted headers as `DRAFT`
+  before promoting to `POSTED` so deferred balance triggers validate every entry) and emits
+  `journal_reconciliation` debit/credit totals in the report.
+- `"outbox"` — imports `outbox_streams` and `outbox_events` (preserving `PUBLISHED` rows and
+  synthesizing `next_sequence = max(sequence) + 1`, rejecting double-encoded string payloads).
+- `"extended"` — imports all 10 migration `0004` tables (`accounting_periods`, `cost_layers`,
+  `lots`, `serial_numbers`, `kit_components`, `suppliers`, `purchase_orders`,
+  `purchase_order_lines`, `transfers`, `transfer_lines`).
+Any populated table outside the enabled slices blocks the **entire** import. Empty tables are
 counted and reported, not fabricated as imported data.
 
 The local ownership manifest is `database/imports/local-shared.json`. It assigns

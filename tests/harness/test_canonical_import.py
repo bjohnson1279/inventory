@@ -208,3 +208,115 @@ def test_missing_tenant_cannot_silently_drop_global_roles():
     records,issues=convert({'roles':[{'id':'admin','name':'Admin'}]}, {})
     assert records == []
     assert any('No tenant records' in issue for issue in issues)
+
+
+def test_import_journals_with_reversals_and_reconciliation(legacy):
+    conn, manifest = legacy
+    select_schema(conn, manifest['source_schema'])
+    conn.execute('''
+        CREATE TABLE journals(
+            tenant_id text, id text, number bigint, entry_date date, description text,
+            accounting_method text, currency text, status text, source_id text,
+            reversal_of text, reference_id text, actor_id text, kind text
+        );
+        CREATE TABLE journal_lines(
+            tenant_id text, id text, journal_id text, account_code text, account_name text,
+            account_category text, side text, amount_cents bigint, memo text
+        );
+        INSERT INTO journals VALUES
+            ('a','j1',1,'2026-12-03','Initial sale','ACCRUAL','USD','POSTED','src-1',NULL,NULL,'u1','MANUAL'),
+            ('a','j2',2,'2026-12-03','Reversal','ACCRUAL','USD','POSTED',NULL,'j1',NULL,'u1','REVERSAL');
+        INSERT INTO journal_lines VALUES
+            ('a','jl1','j1','1000','Cash','ASSET','DEBIT',2500,NULL),
+            ('a','jl2','j1','4000','Sales','REVENUE','CREDIT',2500,NULL),
+            ('a','jl3','j2','4000','Sales','REVENUE','DEBIT',2500,NULL),
+            ('a','jl4','j2','1000','Cash','ASSET','CREDIT',2500,NULL);
+    ''')
+    m = {**manifest, 'include_slices': ['journals']}
+    first = apply(conn, m)
+    assert first['applied'] is True
+    assert first['journal_reconciliation'] == {
+        'journal_count': 2,
+        'posted_count': 2,
+        'debit_cents_total': 5000,
+        'credit_cents_total': 5000,
+    }
+    second = apply(conn, m)
+    assert second['insert'] == 0 and second['already_present'] == first['reconciled_rows']
+
+    # Unbalanced posted journal must fail closed
+    select_schema(conn, manifest['source_schema'])
+    conn.execute("INSERT INTO journals VALUES ('a','j3',3,'2026-12-03','Bad','ACCRUAL','USD','POSTED',NULL,NULL,NULL,'u1','MANUAL')")
+    conn.execute("INSERT INTO journal_lines VALUES ('a','jl5','j3','1000','Cash','ASSET','DEBIT',100,NULL),('a','jl6','j3','4000','Sales','REVENUE','CREDIT',99,NULL)")
+    bad_plan = execute(conn, m)
+    assert any('balance reconciliation' in issue for issue in bad_plan['issues'])
+
+
+def test_import_outbox_preserves_published_and_rejects_string_payload(legacy):
+    conn, manifest = legacy
+    select_schema(conn, manifest['source_schema'])
+    conn.execute('''
+        CREATE TABLE outbox_events(
+            tenant_id text, id text, stream_id text, sequence bigint, aggregate_type text,
+            aggregate_id text, event_type text, payload jsonb, status text, attempts integer,
+            cycle_attempts integer, version bigint, published_at timestamptz
+        );
+        INSERT INTO outbox_events VALUES
+            ('a','ev1','orders',1,'Order','o1','OrderCreated','{"total":100}'::jsonb,'PUBLISHED',1,1,1,now()),
+            ('a','ev2','orders',2,'Order','o2','OrderCreated','{"total":200}'::jsonb,'PENDING',0,0,0,NULL);
+    ''')
+    m = {**manifest, 'include_slices': ['outbox']}
+    rep = apply(conn, m)
+    assert rep['applied'] is True
+    select_schema(conn, manifest['target_schema'])
+    assert conn.execute("SELECT next_sequence FROM outbox_streams WHERE tenant_id='a' AND id='orders'").fetchone()[0] == 3
+    assert conn.execute("SELECT status FROM outbox_events WHERE id='ev1'").fetchone()[0] == 'PUBLISHED'
+
+    # Double-encoded JSON string payload must fail closed
+    select_schema(conn, manifest['source_schema'])
+    conn.execute("INSERT INTO outbox_events VALUES ('a','ev3','orders',3,'Order','o3','Bad','\"stringified\"'::jsonb,'PENDING',0,0,0,NULL)")
+    bad_plan = execute(conn, m)
+    assert any('JSON object' in issue for issue in bad_plan['issues'])
+
+
+def test_import_extended_0004_feature_stores_reconciles_all_tables(legacy):
+    conn, manifest = legacy
+    select_schema(conn, manifest['source_schema'])
+    conn.execute('''
+        INSERT INTO locations VALUES ('back','Backroom','WAREHOUSE');
+        INSERT INTO product_variants VALUES ('v-kit','p1','SKU-KIT','standard');
+        CREATE TABLE accounting_periods(tenant_id text, id text, name text, start_date date, end_date date, status text);
+        CREATE TABLE cost_layers(tenant_id text, id text, variant_id text, location_id text, method text, initial_quantity numeric, remaining_quantity numeric, unit_cost_cents bigint, currency text);
+        CREATE TABLE lots(tenant_id text, id text, variant_id text, location_id text, lot_number text, quantity numeric, status text);
+        CREATE TABLE serial_numbers(tenant_id text, id text, variant_id text, location_id text, lot_id text, serial_number text, status text);
+        CREATE TABLE kit_components(tenant_id text, kit_variant_id text, component_variant_id text, quantity numeric);
+        CREATE TABLE suppliers(tenant_id text, id text, code text, name text, email text, currency text, active boolean);
+        CREATE TABLE purchase_orders(tenant_id text, id text, supplier_id text, location_id text, po_number text, status text, currency text);
+        CREATE TABLE purchase_order_lines(tenant_id text, id text, purchase_order_id text, variant_id text, ordered_quantity numeric, received_quantity numeric, unit_cost_cents bigint);
+        CREATE TABLE transfers(tenant_id text, id text, from_location_id text, to_location_id text, status text);
+        CREATE TABLE transfer_lines(tenant_id text, id text, transfer_id text, variant_id text, quantity numeric, received_quantity numeric);
+        INSERT INTO accounting_periods VALUES ('a','per1','2026-Q4','2026-10-01','2026-12-31','OPEN');
+        INSERT INTO cost_layers VALUES ('a','cl1','v1','shop','FIFO',10,6,500,'USD');
+        INSERT INTO lots VALUES ('a','lot1','v1','shop','LOT-1',6,'ACTIVE');
+        INSERT INTO serial_numbers VALUES ('a','sn1','v1','shop','lot1','SN-001','AVAILABLE');
+        INSERT INTO kit_components VALUES ('a','v-kit','v1',2);
+        INSERT INTO suppliers VALUES ('a','sup1','SUP-1','Acme','ORDERS@Acme.Test','USD',true);
+        INSERT INTO purchase_orders VALUES ('a','po1','sup1','shop','PO-1','PARTIALLY_RECEIVED','USD');
+        INSERT INTO purchase_order_lines VALUES ('a','pol1','po1','v1',10,4,500);
+        INSERT INTO transfers VALUES ('a','tr1','shop','back','IN_TRANSIT');
+        INSERT INTO transfer_lines VALUES ('a','tl1','tr1','v1',3,1);
+    ''')
+    m = {
+        **manifest,
+        'location_owners': {'shop': ['a'], 'back': ['a']},
+        'include_slices': ['extended'],
+    }
+    first = apply(conn, m)
+    assert first['applied'] is True
+    for tbl in (
+        'accounting_periods', 'cost_layers', 'lots', 'serial_numbers', 'kit_components',
+        'suppliers', 'purchase_orders', 'purchase_order_lines', 'transfers', 'transfer_lines',
+    ):
+        assert first['target_counts'][tbl] == 1
+    second = apply(conn, m)
+    assert second['insert'] == 0 and second['already_present'] == first['reconciled_rows']
