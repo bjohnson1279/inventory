@@ -36,11 +36,11 @@ def install(store):
 
 def test_clean_install_repeat_and_physical_check(store):
     conn, schema = install(store)
-    assert run(conn, 'apply', schema)['applied'] == ['0001', '0002', '0003']
+    assert run(conn, 'apply', schema)['applied'] == ['0001', '0002', '0003', '0004']
     assert run(conn, 'check', schema)['pending'] == []
     select_schema(conn, schema)
     assert conn.execute('SELECT count(*) FROM products').fetchone()[0] == 2
-    assert conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] == 3
+    assert conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] == 4
 
 
 def test_upgrade_preserves_rows(store, tmp_path):
@@ -50,7 +50,7 @@ def test_upgrade_preserves_rows(store, tmp_path):
     run(conn, 'apply', schema, tmp_path)
     select_schema(conn, schema)
     conn.execute("INSERT INTO tenants(id,name,created_at) VALUES ('legacy-tenant','Existing',now())")
-    assert run(conn, 'status', schema)['pending'] == ['0002', '0003']
+    assert run(conn, 'status', schema)['pending'] == ['0002', '0003', '0004']
     run(conn, 'apply', schema)
     select_schema(conn, schema)
     assert conn.execute('SELECT name FROM tenants').fetchone()[0] == 'Existing'
@@ -198,10 +198,10 @@ def test_failed_upgrade_preserves_existing_rows_and_history(store, tmp_path):
     conn, schema = install(store)
     for path in MIGRATIONS.glob('*.sql'):
         (tmp_path / path.name).write_bytes(path.read_bytes())
-    (tmp_path / '0004_broken.sql').write_text('ALTER TABLE products ADD COLUMN bad integer; SELECT 1/0;')
+    (tmp_path / '0005_broken.sql').write_text('ALTER TABLE products ADD COLUMN bad integer; SELECT 1/0;')
     with pytest.raises(psycopg.errors.DivisionByZero), conn.transaction():
         run(conn, 'apply', schema, tmp_path)
-    assert run(conn, 'check', schema)['applied'] == ['0001', '0002', '0003']
+    assert run(conn, 'check', schema)['applied'] == ['0001', '0002', '0003', '0004']
     select_schema(conn, schema)
     assert conn.execute('SELECT count(*) FROM products').fetchone()[0] == 2
 
@@ -259,3 +259,75 @@ def test_schema_normalization_preserves_sql_literals_and_identifier_boundaries()
     definition = '''SELECT inventory.products, "inventory".stock, other_inventory.stock, current_setting('inventory.tenant_id'), 'it''s inventory.literal' '''
     expected = '''SELECT @schema.products, @schema.stock, other_inventory.stock, current_setting('inventory.tenant_id'), 'it''s inventory.literal' '''
     assert normalize_schema(definition, 'inventory') == expected
+
+
+def test_extended_feature_store_invariants(store):
+    conn, _ = install(store)
+    conn.execute("INSERT INTO locations(tenant_id,id,name) VALUES ('tenant-a','back','Backroom')")
+    conn.execute("INSERT INTO variants(tenant_id,id,product_id,sku,name,currency) VALUES ('tenant-a','kit-var','parent','KIT-1','Kit','USD')")
+
+    # Accounting periods: valid open period, reject CLOSED without closed_at and inverted date range
+    conn.execute("INSERT INTO accounting_periods(tenant_id,id,name,start_date,end_date,status) VALUES ('tenant-a','p1','2026-Q4','2026-10-01','2026-12-31','OPEN')")
+    for bad_period in (
+        "INSERT INTO accounting_periods(tenant_id,id,name,start_date,end_date,status) VALUES ('tenant-a','p2','Bad','2026-12-31','2026-10-01','OPEN')",
+        "INSERT INTO accounting_periods(tenant_id,id,name,start_date,end_date,status) VALUES ('tenant-a','p3','BadClosed','2026-01-01','2026-03-31','CLOSED')",
+    ):
+        with pytest.raises(psycopg.IntegrityError), conn.transaction():
+            conn.execute(bad_period)
+
+    # Cost layers: reject remaining > initial and cross-tenant location FK
+    conn.execute("INSERT INTO cost_layers(tenant_id,id,variant_id,location_id,method,initial_quantity,remaining_quantity,unit_cost_cents,currency) VALUES ('tenant-a','cl1','variant','shop','FIFO',10,10,500,'USD')")
+    for bad_layer in (
+        "INSERT INTO cost_layers(tenant_id,id,variant_id,location_id,method,initial_quantity,remaining_quantity,unit_cost_cents,currency) VALUES ('tenant-a','cl2','variant','shop','FIFO',10,11,500,'USD')",
+        "INSERT INTO cost_layers(tenant_id,id,variant_id,location_id,method,initial_quantity,remaining_quantity,unit_cost_cents,currency) VALUES ('tenant-a','cl3','variant','other-shop','FIFO',10,10,500,'USD')",
+    ):
+        with pytest.raises(psycopg.IntegrityError), conn.transaction():
+            conn.execute(bad_layer)
+
+    # Lots & serial numbers: same serial allowed across tenants, duplicate rejected within tenant
+    conn.execute("INSERT INTO lots(tenant_id,id,variant_id,location_id,lot_number,quantity) VALUES ('tenant-a','lot1','variant','shop','LOT-001',5)")
+    conn.execute("INSERT INTO serial_numbers(tenant_id,id,variant_id,location_id,lot_id,serial_number) VALUES ('tenant-a','sn1','variant','shop','lot1','SN-100'),('tenant-b','sn1','variant','other-shop',NULL,'SN-100')")
+    with pytest.raises(psycopg.IntegrityError), conn.transaction():
+        conn.execute("INSERT INTO serial_numbers(tenant_id,id,variant_id,location_id,serial_number) VALUES ('tenant-a','sn2','variant','shop','SN-100')")
+
+    # Kit components: reject self-cycle
+    conn.execute("INSERT INTO kit_components(tenant_id,kit_variant_id,component_variant_id,quantity) VALUES ('tenant-a','kit-var','variant',2)")
+    with pytest.raises(psycopg.IntegrityError), conn.transaction():
+        conn.execute("INSERT INTO kit_components(tenant_id,kit_variant_id,component_variant_id,quantity) VALUES ('tenant-a','variant','variant',1)")
+
+    # Procurement & transfers: reject over-receipt and self-transfer
+    conn.execute("INSERT INTO suppliers(tenant_id,id,code,name,email,currency) VALUES ('tenant-a','sup1','SUP-1','Acme','orders@acme.test','USD')")
+    conn.execute("INSERT INTO purchase_orders(tenant_id,id,supplier_id,location_id,po_number,currency) VALUES ('tenant-a','po1','sup1','shop','PO-100','USD')")
+    conn.execute("INSERT INTO purchase_order_lines(tenant_id,id,purchase_order_id,variant_id,ordered_quantity,received_quantity,unit_cost_cents) VALUES ('tenant-a','pol1','po1','variant',10,4,500)")
+    with pytest.raises(psycopg.IntegrityError), conn.transaction():
+        conn.execute("UPDATE purchase_order_lines SET received_quantity=11 WHERE id='pol1'")
+
+    conn.execute("INSERT INTO transfers(tenant_id,id,from_location_id,to_location_id,status) VALUES ('tenant-a','tr1','shop','back','IN_TRANSIT')")
+    conn.execute("INSERT INTO transfer_lines(tenant_id,id,transfer_id,variant_id,quantity,received_quantity) VALUES ('tenant-a','tl1','tr1','variant',5,2)")
+    for bad_transfer in (
+        "INSERT INTO transfers(tenant_id,id,from_location_id,to_location_id) VALUES ('tenant-a','tr-self','shop','shop')",
+        "UPDATE transfer_lines SET received_quantity=6 WHERE id='tl1'",
+    ):
+        with pytest.raises(psycopg.IntegrityError), conn.transaction():
+            conn.execute(bad_transfer)
+
+
+def test_extended_feature_stores_forced_rls(store):
+    conn, schema = install(store)
+    conn.execute("INSERT INTO suppliers(tenant_id,id,code,name) VALUES ('tenant-a','s1','SUP-A','Alpha Sup'),('tenant-b','s1','SUP-B','Beta Sup')")
+    conn.execute("INSERT INTO cost_layers(tenant_id,id,variant_id,location_id,initial_quantity,remaining_quantity,unit_cost_cents,currency) VALUES ('tenant-a','c1','variant','shop',5,5,100,'USD'),('tenant-b','c1','variant','other-shop',9,9,200,'USD')")
+
+    role = 'canonical_ext_role_' + uuid.uuid4().hex
+    conn.execute(sql.SQL('CREATE ROLE {} NOLOGIN').format(sql.Identifier(role)))
+    conn.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(role)))
+    conn.execute(sql.SQL('GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(role)))
+    conn.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(role)))
+
+    conn.execute("SELECT set_config('inventory.tenant_id','tenant-a',true)")
+    assert conn.execute('SELECT code FROM suppliers').fetchall() == [('SUP-A',)]
+    assert conn.execute('SELECT unit_cost_cents FROM cost_layers').fetchall() == [(100,)]
+
+    conn.execute("SELECT set_config('inventory.tenant_id','tenant-b',true)")
+    assert conn.execute('SELECT code FROM suppliers').fetchall() == [('SUP-B',)]
+    assert conn.execute('SELECT unit_cost_cents FROM cost_layers').fetchall() == [(200,)]
+    conn.execute('RESET ROLE')
