@@ -2,9 +2,9 @@ name: Canonical PostgreSQL schema
 
 on:
   push:
-    paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml']
+    paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'scripts/bootstrap_canonical_runtime.py', 'docker-compose.canonical.yml', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml']
   pull_request:
-    paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml', 'python-ddd-inventory', 'js-ddd-inventory', 'gql-ddd-inventory', 'php-ddd-inventory']
+    paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'scripts/bootstrap_canonical_runtime.py', 'docker-compose.canonical.yml', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml', 'python-ddd-inventory', 'js-ddd-inventory', 'gql-ddd-inventory', 'php-ddd-inventory']
 
 jobs:
   schema:

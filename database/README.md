@@ -162,6 +162,22 @@ a new plan. The copy is a snapshot, **not live synchronization**. Reconcile agai
 and implement a controlled final delta before repository cutover if legacy
 writes resume. Do not enable both sets of repositories as independent writers.
 
+## Docker Compose canonical profile
+
+To run all four backends (`gql-backend`, `express-backend`, `php-backend`, `python-backend`)
+in `STORAGE_MODE=canonical` against a single shared PostgreSQL 16 database under a
+`NOBYPASSRLS` runtime role, layer `docker-compose.canonical.yml` on top of `docker-compose.yml`:
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.canonical.yml up --build
+```
+
+The one-shot `canonical-migrator` service runs `scripts/bootstrap_canonical_runtime.py` as
+the PostgreSQL administrator to apply `0001`–`0004`, provision the unprivileged
+`CANONICAL_RUNTIME_USER` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`), grant
+`USAGE` and table DML privileges on `CANONICAL_SCHEMA`, and verify zero physical drift
+before any backend starts.
+
 ## Verification
 
 Tests use unique schemas and transaction rollback, including test roles; no
