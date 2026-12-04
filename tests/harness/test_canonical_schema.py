@@ -331,3 +331,48 @@ def test_extended_feature_stores_forced_rls(store):
     assert conn.execute('SELECT code FROM suppliers').fetchall() == [('SUP-B',)]
     assert conn.execute('SELECT unit_cost_cents FROM cost_layers').fetchall() == [(200,)]
     conn.execute('RESET ROLE')
+
+
+def test_bootstrap_canonical_runtime_provisions_nobypassrls_role(store):
+    from scripts.bootstrap_canonical_runtime import bootstrap_canonical_runtime
+
+    conn, schema = store
+    role = 'canonical_boot_' + uuid.uuid4().hex[:12]
+    res1 = bootstrap_canonical_runtime(conn, schema, role, 'boot_secret_123')
+    assert res1['applied'] == ['0001', '0002', '0003', '0004']
+    assert res1['pending'] == []
+
+    # Repeat bootstrap is idempotent
+    res2 = bootstrap_canonical_runtime(conn, schema, role, 'boot_secret_456')
+    assert res2['applied'] == ['0001', '0002', '0003', '0004']
+    assert res2['pending'] == []
+
+    rolsuper, rolbypassrls = conn.execute(
+        'SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = %s',
+        (role,),
+    ).fetchone()
+    assert rolsuper is False and rolbypassrls is False
+
+    # Verify the provisioned role enforces forced RLS
+    select_schema(conn, schema)
+    conn.execute("INSERT INTO tenants(id,name) VALUES ('tenant-a','Alpha')")
+    conn.execute(sql.SQL('SET LOCAL ROLE {}').format(sql.Identifier(role)))
+    conn.execute("SELECT set_config('inventory.tenant_id','',true)")
+    assert conn.execute('SELECT count(*) FROM tenants').fetchone()[0] == 0
+    conn.execute("SELECT set_config('inventory.tenant_id','tenant-a',true)")
+    assert conn.execute('SELECT id FROM tenants').fetchall() == [('tenant-a',)]
+    conn.execute('RESET ROLE')
+
+
+def test_docker_compose_canonical_profile_wires_all_four_backends():
+    from pathlib import Path
+
+    compose_path = Path(__file__).resolve().parents[2] / 'docker-compose.canonical.yml'
+    raw = compose_path.read_text(encoding='utf-8')
+    assert 'canonical-migrator:' in raw
+    assert 'scripts.bootstrap_canonical_runtime' in raw
+    for svc in ('gql-backend:', 'express-backend:', 'php-backend:', 'python-backend:'):
+        assert svc in raw
+    assert raw.count('- STORAGE_MODE=canonical') == 4
+    assert raw.count('CANONICAL_RUNTIME_USER') >= 5
+    assert raw.count('service_completed_successfully') == 4

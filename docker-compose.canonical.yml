@@ -1,0 +1,65 @@
+# Docker Compose override for running all 4 backends in STORAGE_MODE=canonical
+# against a single shared PostgreSQL 16 canonical schema under a NOBYPASSRLS role.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.canonical.yml up --build
+
+services:
+  canonical-migrator:
+    image: python:3.11-slim
+    container_name: inventory-canonical-migrator
+    restart: "no"
+    working_dir: /workspace
+    environment:
+      PYTHONPATH: /workspace
+      CANONICAL_ADMIN_DATABASE_URL: postgresql://${POSTGRES_USER:-inventory_user}:${POSTGRES_PASSWORD:-inventory_password}@postgres:5432/${POSTGRES_DB:-inventory_db}
+      CANONICAL_SCHEMA: ${CANONICAL_SCHEMA:-inventory}
+      CANONICAL_RUNTIME_USER: ${CANONICAL_RUNTIME_USER:-inventory_canonical_app}
+      CANONICAL_RUNTIME_PASSWORD: ${CANONICAL_RUNTIME_PASSWORD:-canonical_app_password}
+    volumes:
+      - ./database:/workspace/database:ro
+      - ./scripts:/workspace/scripts:ro
+    command: >
+      sh -c "pip install --no-cache-dir -q -r database/requirements.txt &&
+             python -m scripts.bootstrap_canonical_runtime"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - inventory-net
+
+  gql-backend:
+    environment:
+      - STORAGE_MODE=canonical
+      - CANONICAL_SCHEMA=${CANONICAL_SCHEMA:-inventory}
+      - CANONICAL_DATABASE_URL=postgresql://${CANONICAL_RUNTIME_USER:-inventory_canonical_app}:${CANONICAL_RUNTIME_PASSWORD:-canonical_app_password}@postgres:5432/${POSTGRES_DB:-inventory_db}
+    depends_on:
+      canonical-migrator:
+        condition: service_completed_successfully
+
+  express-backend:
+    environment:
+      - STORAGE_MODE=canonical
+      - CANONICAL_SCHEMA=${CANONICAL_SCHEMA:-inventory}
+      - CANONICAL_DATABASE_URL=postgresql://${CANONICAL_RUNTIME_USER:-inventory_canonical_app}:${CANONICAL_RUNTIME_PASSWORD:-canonical_app_password}@postgres:5432/${POSTGRES_DB:-inventory_db}
+    depends_on:
+      canonical-migrator:
+        condition: service_completed_successfully
+
+  php-backend:
+    environment:
+      - STORAGE_MODE=canonical
+      - CANONICAL_SCHEMA=${CANONICAL_SCHEMA:-inventory}
+      - CANONICAL_DATABASE_URL=postgresql://${CANONICAL_RUNTIME_USER:-inventory_canonical_app}:${CANONICAL_RUNTIME_PASSWORD:-canonical_app_password}@postgres:5432/${POSTGRES_DB:-inventory_db}
+    depends_on:
+      canonical-migrator:
+        condition: service_completed_successfully
+
+  python-backend:
+    environment:
+      - STORAGE_MODE=canonical
+      - CANONICAL_SCHEMA=${CANONICAL_SCHEMA:-inventory}
+      - CANONICAL_DATABASE_URL=postgresql://${CANONICAL_RUNTIME_USER:-inventory_canonical_app}:${CANONICAL_RUNTIME_PASSWORD:-canonical_app_password}@postgres:5432/${POSTGRES_DB:-inventory_db}
+    depends_on:
+      canonical-migrator:
+        condition: service_completed_successfully
