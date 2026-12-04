@@ -30,16 +30,75 @@ except ModuleNotFoundError:  # python scripts/import_canonical_data.py
 
 EXCLUDED = {'tenant_registry': 'Connection routing configuration, not tenant business records',
             '_prisma_migrations': 'Legacy migration history', 'schema_migrations': 'Legacy migration history'}
-SUPPORTED = {'tenants','users','roles','permissions','user_roles','role_permissions',
-             'locations','products','product_variants','barcodes','barcode_assignments',
-             'inventory_items','inventories','product_locations'}
+SUPPORTED_CORE = {'tenants','users','roles','permissions','user_roles','role_permissions',
+                  'locations','products','product_variants','barcodes','barcode_assignments',
+                  'inventory_items','inventories','product_locations'}
+SLICE_TABLES = {
+    'journals': {'journals', 'journal_lines'},
+    'outbox': {'outbox_streams', 'outbox_events'},
+    'extended': {
+        'accounting_periods', 'cost_layers', 'lots', 'serial_numbers', 'kit_components',
+        'suppliers', 'purchase_orders', 'purchase_order_lines', 'transfers', 'transfer_lines',
+    },
+}
+SUPPORTED = SUPPORTED_CORE
+TABLES_WITHOUT_METADATA = {'journals', 'journal_lines', 'outbox_streams', 'outbox_events'}
 KEYS = {
     'tenants': ('id',), 'roles': ('tenant_id','id'), 'permissions': ('tenant_id','id'),
     'users': ('tenant_id','id'), 'role_permissions': ('tenant_id','role_id','permission_id'),
     'user_roles': ('tenant_id','user_id','role_id'), 'locations': ('tenant_id','id'),
     'products': ('tenant_id','id'), 'variants': ('tenant_id','id'),
     'barcodes': ('tenant_id','value'), 'stock': ('tenant_id','variant_id','location_id'),
+    'journals': ('tenant_id','id'), 'journal_lines': ('tenant_id','id'),
+    'outbox_streams': ('tenant_id','id'), 'outbox_events': ('tenant_id','id'),
+    'accounting_periods': ('tenant_id','id'), 'cost_layers': ('tenant_id','id'),
+    'lots': ('tenant_id','id'), 'serial_numbers': ('tenant_id','id'),
+    'kit_components': ('tenant_id','kit_variant_id','component_variant_id'),
+    'suppliers': ('tenant_id','id'), 'purchase_orders': ('tenant_id','id'),
+    'purchase_order_lines': ('tenant_id','id'), 'transfers': ('tenant_id','id'),
+    'transfer_lines': ('tenant_id','id'),
 }
+CORE_LOCK_TABLES = (
+    'tenants', 'roles', 'permissions', 'users', 'role_permissions', 'user_roles',
+    'locations', 'products', 'variants', 'barcodes', 'stock',
+)
+
+
+def enabled_slices(manifest):
+    raw = manifest.get('include_slices') or []
+    if not isinstance(raw, list):
+        raise SchemaError('manifest include_slices must be a list')
+    unknown = set(raw) - set(SLICE_TABLES)
+    if unknown:
+        raise SchemaError(f'Unknown include_slices entries: {sorted(unknown)}')
+    return set(raw)
+
+
+def parse_exact_cents(row, cents_key, amount_key, label, allow_zero=True):
+    if row.get(cents_key) is not None:
+        val = int(row[cents_key])
+    elif row.get(amount_key) is not None:
+        cents = Decimal(str(row[amount_key])) * 100
+        if not cents.is_finite() or cents != cents.to_integral_value():
+            raise SchemaError(f'{label}: amount is not exact integer cents')
+        val = int(cents)
+    else:
+        raise SchemaError(f'{label}: missing {cents_key}/{amount_key}')
+    lo = 0 if allow_zero else 1
+    if not lo <= val <= 9007199254740991:
+        raise SchemaError(f'{label}: cents out of exact integer bounds')
+    return val
+
+
+def parse_qty(raw, label, positive=False):
+    q = Decimal(str(raw))
+    if not q.is_finite() or q != q.quantize(Decimal('.000001')):
+        raise SchemaError(f'{label}: invalid decimal quantity')
+    if positive and q <= 0:
+        raise SchemaError(f'{label}: quantity must be > 0')
+    if not positive and q < 0:
+        raise SchemaError(f'{label}: quantity must be >= 0')
+    return q
 
 
 def json_value(value):
@@ -102,10 +161,15 @@ def convert(source, manifest):
     issues, records = [], []
     seen = {}
     tenants = {str(r['id']) for r in source.get('tenants', [])}
+    slices = enabled_slices(manifest)
+    allowed_tables = set(SUPPORTED_CORE)
+    for s in slices:
+        allowed_tables |= SLICE_TABLES[s]
 
     def add(stable, row, target, values, key=None):
         # Empty legacy timestamps use the DB insertion default; preserve NULL in metadata.
-        values['source_metadata'] = metadata(row)
+        if target not in TABLES_WITHOUT_METADATA:
+            values['source_metadata'] = metadata(row)
         identity = (target, encoded({name:values[name] for name in KEYS[target]}))
         record = Record(stable, encoded(key if key is not None else {k:row[k] for k in ('id',) if k in row}), digest(row), target, values)
         if identity in seen:
@@ -124,9 +188,9 @@ def convert(source, manifest):
         return sorted(tenants)
 
     for table, rows in source.items():
-        if table not in SUPPORTED and table not in EXCLUDED and rows:
+        if table not in allowed_tables and table not in EXCLUDED and rows:
             issues.append(f'{table}: {len(rows)} rows need a dedicated importer')
-    if not tenants and any(source.get(table) for table in SUPPORTED - {'tenants'}):
+    if not tenants and any(source.get(table) for table in allowed_tables - {'tenants'}):
         issues.append('No tenant records; cannot assign populated legacy data')
     try:
         for row in source.get('tenants', []):
@@ -262,6 +326,224 @@ def convert(source, manifest):
                     raise SchemaError(f'{table}: invalid stock quantities')
                 add(table, row, 'stock', {'tenant_id':tenant,'variant_id':identifier,'location_id':location,'quantity':quantities[0],
                     'allocated':quantities[1],'in_transit':quantities[2],'version':row.get('version',row.get('version_id',0))}, {'variant':identifier,'location':location})
+
+        if 'journals' in slices:
+            journal_rows = list(source.get('journals', []))
+            # Order non-reversal journals before reversals so self-FK (tenant_id, reversal_of) resolves cleanly.
+            journal_rows.sort(key=lambda r: (1 if r.get('reversal_of') else 0, str(r.get('tenant_id')), int(r.get('number', 0)), str(r.get('id'))))
+            journal_keys = {}
+            for row in journal_rows:
+                tenant = str(row['tenant_id'])
+                if tenant not in tenants: raise SchemaError('journals: unknown tenant')
+                jid = str(row['id'])
+                currency = str(row.get('currency') or manifest.get('currency') or '').upper()
+                if len(currency) != 3: raise SchemaError('journals: 3-letter currency required')
+                status = str(row.get('status', 'DRAFT')).upper()
+                if status not in ('DRAFT', 'POSTED'): raise SchemaError('journals: invalid status')
+                method = str(row.get('accounting_method', 'ACCRUAL')).upper()
+                if method not in ('CASH', 'ACCRUAL'): raise SchemaError('journals: invalid accounting_method')
+                kind = str(row.get('kind', 'MANUAL')).upper()
+                entry_date = row['entry_date'] if isinstance(row['entry_date'], date) else date.fromisoformat(str(row['entry_date']))
+                values = {
+                    'tenant_id': tenant, 'id': jid, 'number': int(row['number']), 'entry_date': entry_date,
+                    'description': str(row['description']), 'accounting_method': method, 'currency': currency,
+                    'status': status, 'source_id': row.get('source_id'), 'reversal_of': row.get('reversal_of'),
+                    'reference_id': row.get('reference_id'), 'actor_id': str(row['actor_id']), 'kind': kind,
+                }
+                if row.get('created_at'): values['created_at'] = row['created_at']
+                journal_keys[(tenant, jid)] = status
+                add('journals', row, 'journals', values)
+
+            line_totals = {k: [0, 0, 0] for k in journal_keys}
+            for row in source.get('journal_lines', []):
+                tenant, jid = str(row['tenant_id']), str(row['journal_id'])
+                if (tenant, jid) not in journal_keys: raise SchemaError('journal_lines: unknown journal')
+                side = str(row['side']).upper()
+                if side not in ('DEBIT', 'CREDIT'): raise SchemaError('journal_lines: invalid side')
+                cents = parse_exact_cents(row, 'amount_cents', 'amount', 'journal_lines', allow_zero=False)
+                line_totals[(tenant, jid)][0] += 1
+                if side == 'DEBIT': line_totals[(tenant, jid)][1] += cents
+                else: line_totals[(tenant, jid)][2] += cents
+                add('journal_lines', row, 'journal_lines', {
+                    'tenant_id': tenant, 'id': str(row['id']), 'journal_id': jid,
+                    'account_code': str(row['account_code']), 'account_name': str(row['account_name']),
+                    'account_category': str(row['account_category']), 'side': side, 'amount_cents': cents,
+                    'memo': row.get('memo'),
+                })
+            for (tenant, jid), status in journal_keys.items():
+                cnt, deb, cred = line_totals[(tenant, jid)]
+                if status == 'POSTED' and (cnt < 2 or cnt > 100 or deb <= 0 or deb != cred):
+                    raise SchemaError(f'journals: posted journal {jid} failed balance reconciliation')
+
+        if 'outbox' in slices:
+            stream_max = {}
+            explicit_streams = {}
+            for row in source.get('outbox_streams', []):
+                tenant, sid = str(row['tenant_id']), str(row['id'])
+                if tenant not in tenants: raise SchemaError('outbox_streams: unknown tenant')
+                explicit_streams[(tenant, sid)] = row
+                stream_max[(tenant, sid)] = max(int(row.get('next_sequence', 1)), 1)
+            event_rows = list(source.get('outbox_events', []))
+            for row in event_rows:
+                tenant, sid, seq = str(row['tenant_id']), str(row['stream_id']), int(row['sequence'])
+                if tenant not in tenants: raise SchemaError('outbox_events: unknown tenant')
+                if seq < 1: raise SchemaError('outbox_events: sequence must be >= 1')
+                stream_max[(tenant, sid)] = max(stream_max.get((tenant, sid), 1), seq + 1)
+            for (tenant, sid), next_seq in sorted(stream_max.items()):
+                src_row = explicit_streams.get((tenant, sid), {'tenant_id': tenant, 'id': sid, 'next_sequence': next_seq})
+                add('outbox_streams', src_row, 'outbox_streams', {'tenant_id': tenant, 'id': sid, 'next_sequence': next_seq}, {'tenant_id': tenant, 'id': sid})
+            for row in event_rows:
+                tenant = str(row['tenant_id'])
+                payload = row['payload']
+                if isinstance(payload, str):
+                    raise SchemaError('outbox_events: payload must be a JSON object, not an encoded string')
+                if not isinstance(payload, dict):
+                    raise SchemaError('outbox_events: payload must be a JSON object')
+                status = str(row.get('status', 'PENDING')).upper()
+                values = {
+                    'tenant_id': tenant, 'id': str(row['id']), 'stream_id': str(row['stream_id']),
+                    'sequence': int(row['sequence']), 'aggregate_type': str(row['aggregate_type']),
+                    'aggregate_id': str(row['aggregate_id']), 'event_type': str(row['event_type']),
+                    'payload': payload, 'status': status, 'attempts': int(row.get('attempts', 0)),
+                    'cycle_attempts': int(row.get('cycle_attempts', 0)), 'version': int(row.get('version', 0)),
+                    'next_attempt_at': row.get('next_attempt_at'), 'last_attempt_at': row.get('last_attempt_at'),
+                    'last_error': row.get('last_error'), 'lease_token': row.get('lease_token'),
+                    'lease_expires_at': row.get('lease_expires_at'), 'published_at': row.get('published_at'),
+                }
+                if row.get('occurred_at'): values['occurred_at'] = row['occurred_at']
+                add('outbox_events', row, 'outbox_events', values)
+
+        if 'extended' in slices:
+            for row in source.get('accounting_periods', []):
+                tenant = str(row['tenant_id'])
+                if tenant not in tenants: raise SchemaError('accounting_periods: unknown tenant')
+                sd = row['start_date'] if isinstance(row['start_date'], date) else date.fromisoformat(str(row['start_date']))
+                ed = row['end_date'] if isinstance(row['end_date'], date) else date.fromisoformat(str(row['end_date']))
+                values = {
+                    'tenant_id': tenant, 'id': str(row['id']), 'name': str(row['name']),
+                    'start_date': sd, 'end_date': ed, 'status': str(row.get('status', 'OPEN')).upper(),
+                    'closed_at': row.get('closed_at'), 'closed_by': row.get('closed_by'),
+                }
+                if row.get('created_at'): values['created_at'] = row['created_at']
+                add('accounting_periods', row, 'accounting_periods', values)
+            for row in source.get('cost_layers', []):
+                tenant, vid, lid = str(row['tenant_id']), str(row['variant_id']), str(row['location_id'])
+                if (tenant, lid) not in location_keys or variant_index.get(vid) != (tenant, vid):
+                    raise SchemaError('cost_layers: unknown variant or location')
+                init_q = parse_qty(row['initial_quantity'], 'cost_layers', positive=True)
+                rem_q = parse_qty(row['remaining_quantity'], 'cost_layers', positive=False)
+                if rem_q > init_q: raise SchemaError('cost_layers: remaining_quantity exceeds initial_quantity')
+                cents = parse_exact_cents(row, 'unit_cost_cents', 'unit_cost', 'cost_layers')
+                values = {
+                    'tenant_id': tenant, 'id': str(row['id']), 'variant_id': vid, 'location_id': lid,
+                    'method': str(row.get('method', 'FIFO')).upper(), 'initial_quantity': init_q,
+                    'remaining_quantity': rem_q, 'unit_cost_cents': cents,
+                    'currency': str(row.get('currency') or manifest.get('currency') or 'USD').upper(),
+                    'source_movement_id': row.get('source_movement_id'), 'version': int(row.get('version', 0)),
+                }
+                if row.get('received_at'): values['received_at'] = row['received_at']
+                add('cost_layers', row, 'cost_layers', values)
+            lot_keys = set()
+            for row in source.get('lots', []):
+                tenant, vid, lid = str(row['tenant_id']), str(row['variant_id']), str(row['location_id'])
+                if (tenant, lid) not in location_keys or variant_index.get(vid) != (tenant, vid):
+                    raise SchemaError('lots: unknown variant or location')
+                lot_keys.add((tenant, str(row['id'])))
+                values = {
+                    'tenant_id': tenant, 'id': str(row['id']), 'variant_id': vid, 'location_id': lid,
+                    'lot_number': str(row['lot_number']), 'quantity': parse_qty(row.get('quantity', 0), 'lots'),
+                    'manufactured_at': row.get('manufactured_at'), 'expires_at': row.get('expires_at'),
+                    'status': str(row.get('status', 'ACTIVE')).upper(),
+                }
+                if row.get('created_at'): values['created_at'] = row['created_at']
+                add('lots', row, 'lots', values)
+            for row in source.get('serial_numbers', []):
+                tenant, vid = str(row['tenant_id']), str(row['variant_id'])
+                if variant_index.get(vid) != (tenant, vid): raise SchemaError('serial_numbers: unknown variant')
+                lid = str(row['location_id']) if row.get('location_id') is not None else None
+                if lid is not None and (tenant, lid) not in location_keys: raise SchemaError('serial_numbers: unknown location')
+                lot_id = str(row['lot_id']) if row.get('lot_id') is not None else None
+                if lot_id is not None and (tenant, lot_id) not in lot_keys: raise SchemaError('serial_numbers: unknown lot')
+                cents = parse_exact_cents(row, 'unit_cost_cents', 'unit_cost', 'serial_numbers') if (row.get('unit_cost_cents') is not None or row.get('unit_cost') is not None) else None
+                values = {
+                    'tenant_id': tenant, 'id': str(row['id']), 'variant_id': vid, 'location_id': lid,
+                    'lot_id': lot_id, 'serial_number': str(row['serial_number']),
+                    'status': str(row.get('status', 'AVAILABLE')).upper(),
+                    'unit_cost_cents': cents, 'currency': str(row['currency']).upper() if row.get('currency') else None,
+                }
+                if row.get('created_at'): values['created_at'] = row['created_at']
+                add('serial_numbers', row, 'serial_numbers', values)
+            for row in source.get('kit_components', []):
+                tenant, kvid, cvid = str(row['tenant_id']), str(row['kit_variant_id']), str(row['component_variant_id'])
+                if variant_index.get(kvid) != (tenant, kvid) or variant_index.get(cvid) != (tenant, cvid):
+                    raise SchemaError('kit_components: unknown kit or component variant')
+                add('kit_components', row, 'kit_components', {
+                    'tenant_id': tenant, 'kit_variant_id': kvid, 'component_variant_id': cvid,
+                    'quantity': parse_qty(row['quantity'], 'kit_components', positive=True),
+                }, {'kit': kvid, 'component': cvid})
+            supplier_keys = set()
+            for row in source.get('suppliers', []):
+                tenant = str(row['tenant_id'])
+                if tenant not in tenants: raise SchemaError('suppliers: unknown tenant')
+                supplier_keys.add((tenant, str(row['id'])))
+                email = row['email'].strip().lower() if row.get('email') and str(row['email']).strip() else None
+                values = {
+                    'tenant_id': tenant, 'id': str(row['id']), 'code': str(row['code']), 'name': str(row['name']),
+                    'email': email, 'currency': str(row.get('currency') or manifest.get('currency') or 'USD').upper(),
+                    'active': bool(row.get('active', True)),
+                }
+                if row.get('created_at'): values['created_at'] = row['created_at']
+                add('suppliers', row, 'suppliers', values)
+            po_keys = set()
+            for row in source.get('purchase_orders', []):
+                tenant, sid, lid = str(row['tenant_id']), str(row['supplier_id']), str(row['location_id'])
+                if (tenant, sid) not in supplier_keys or (tenant, lid) not in location_keys:
+                    raise SchemaError('purchase_orders: unknown supplier or location')
+                po_keys.add((tenant, str(row['id'])))
+                values = {
+                    'tenant_id': tenant, 'id': str(row['id']), 'supplier_id': sid, 'location_id': lid,
+                    'po_number': str(row['po_number']), 'status': str(row.get('status', 'DRAFT')).upper(),
+                    'currency': str(row.get('currency') or manifest.get('currency') or 'USD').upper(),
+                    'expected_at': row.get('expected_at'),
+                }
+                if row.get('created_at'): values['created_at'] = row['created_at']
+                add('purchase_orders', row, 'purchase_orders', values)
+            for row in source.get('purchase_order_lines', []):
+                tenant, pid, vid = str(row['tenant_id']), str(row['purchase_order_id']), str(row['variant_id'])
+                if (tenant, pid) not in po_keys or variant_index.get(vid) != (tenant, vid):
+                    raise SchemaError('purchase_order_lines: unknown purchase order or variant')
+                oqty = parse_qty(row['ordered_quantity'], 'purchase_order_lines', positive=True)
+                rqty = parse_qty(row.get('received_quantity', 0), 'purchase_order_lines')
+                if rqty > oqty: raise SchemaError('purchase_order_lines: received_quantity exceeds ordered_quantity')
+                cents = parse_exact_cents(row, 'unit_cost_cents', 'unit_cost', 'purchase_order_lines')
+                add('purchase_order_lines', row, 'purchase_order_lines', {
+                    'tenant_id': tenant, 'id': str(row['id']), 'purchase_order_id': pid, 'variant_id': vid,
+                    'ordered_quantity': oqty, 'received_quantity': rqty, 'unit_cost_cents': cents,
+                })
+            transfer_keys = set()
+            for row in source.get('transfers', []):
+                tenant, flid, tlid = str(row['tenant_id']), str(row['from_location_id']), str(row['to_location_id'])
+                if (tenant, flid) not in location_keys or (tenant, tlid) not in location_keys:
+                    raise SchemaError('transfers: unknown from/to location')
+                transfer_keys.add((tenant, str(row['id'])))
+                values = {
+                    'tenant_id': tenant, 'id': str(row['id']), 'from_location_id': flid, 'to_location_id': tlid,
+                    'status': str(row.get('status', 'DRAFT')).upper(),
+                    'shipped_at': row.get('shipped_at'), 'received_at': row.get('received_at'),
+                }
+                if row.get('created_at'): values['created_at'] = row['created_at']
+                add('transfers', row, 'transfers', values)
+            for row in source.get('transfer_lines', []):
+                tenant, tid, vid = str(row['tenant_id']), str(row['transfer_id']), str(row['variant_id'])
+                if (tenant, tid) not in transfer_keys or variant_index.get(vid) != (tenant, vid):
+                    raise SchemaError('transfer_lines: unknown transfer or variant')
+                qty = parse_qty(row['quantity'], 'transfer_lines', positive=True)
+                rqty = parse_qty(row.get('received_quantity', 0), 'transfer_lines')
+                if rqty > qty: raise SchemaError('transfer_lines: received_quantity exceeds quantity')
+                add('transfer_lines', row, 'transfer_lines', {
+                    'tenant_id': tenant, 'id': str(row['id']), 'transfer_id': tid, 'variant_id': vid,
+                    'quantity': qty, 'received_quantity': rqty,
+                })
     except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
         issues.append(f'Unsupported or invalid legacy shape ({type(exc).__name__})')
     except SchemaError as exc:
@@ -281,14 +563,26 @@ def parameters(values):
 
 
 def insert_records(conn, target, records):
+    posted_journals = []
     for record in records:
         if select_row(conn,target,record) is None:
-            names = list(record.values)
+            values = dict(record.values)
+            if record.table == 'journals' and values.get('status') == 'POSTED':
+                # Insert as DRAFT so journal_lines_immutable allows attaching lines before posting.
+                values['status'] = 'DRAFT'
+                posted_journals.append(record)
+            names = list(values)
             conn.execute(sql.SQL('INSERT INTO {}.{} ({}) VALUES ({})').format(sql.Identifier(target),sql.Identifier(record.table),
-                sql.SQL(',').join(map(sql.Identifier,names)),sql.SQL(',').join(sql.Placeholder() for _ in names)), parameters(record.values.values()))
+                sql.SQL(',').join(map(sql.Identifier,names)),sql.SQL(',').join(sql.Placeholder() for _ in names)), parameters(values.values()))
+    for record in posted_journals:
+        conn.execute(
+            sql.SQL("UPDATE {}.journals SET status = 'POSTED' WHERE tenant_id = %s AND id = %s").format(sql.Identifier(target)),
+            (record.values['tenant_id'], record.values['id']),
+        )
+    conn.execute('SET CONSTRAINTS ALL IMMEDIATE')
+    for record in records:
         imported = select_row(conn,target,record)
         if imported is None or any(imported[k] != v for k,v in record.values.items()): raise SchemaError('Post-import row reconciliation failed')
-    conn.execute('SET CONSTRAINTS ALL IMMEDIATE')
 
 
 def execute(conn, manifest, apply=False, expected_plan=None):
@@ -306,7 +600,11 @@ def execute(conn, manifest, apply=False, expected_plan=None):
         # Freeze source writes and canonical changes while reconciling the copy.
         names = sorted(source)
         conn.execute(sql.SQL('LOCK TABLE {} IN SHARE MODE').format(sql.SQL(',').join(sql.SQL('{}.{}').format(sql.Identifier(source_schema),sql.Identifier(t)) for t in names)))
-        conn.execute(sql.SQL('LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE').format(sql.SQL(',').join(sql.SQL('{}.{}').format(sql.Identifier(target),sql.Identifier(t)) for t in [*KEYS,'import_rows'])))
+        lock_targets = list(CORE_LOCK_TABLES)
+        for s in sorted(enabled_slices(manifest)):
+            lock_targets.extend(sorted(SLICE_TABLES[s]))
+        lock_targets.append('import_rows')
+        conn.execute(sql.SQL('LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE').format(sql.SQL(',').join(sql.SQL('{}.{}').format(sql.Identifier(target),sql.Identifier(t)) for t in lock_targets)))
         source = load_tables(conn, source_schema)
     records, issues = convert(source, manifest)
     target_rows = load_tables(conn, target)
@@ -333,6 +631,15 @@ def execute(conn, manifest, apply=False, expected_plan=None):
         'excluded':{t:reason for t,reason in EXCLUDED.items() if t in source},
         'target_counts':dict(sorted(Counter(r.table for r in records).items())),
         'insert':inserting,'already_present':existing,'issues':sorted(set(issues)),'applied':False}
+    if 'journals' in enabled_slices(manifest):
+        j_recs = [r for r in records if r.table == 'journals']
+        jl_recs = [r for r in records if r.table == 'journal_lines']
+        report['journal_reconciliation'] = {
+            'journal_count': len(j_recs),
+            'posted_count': sum(1 for r in j_recs if r.values['status'] == 'POSTED'),
+            'debit_cents_total': sum(r.values['amount_cents'] for r in jl_recs if r.values['side'] == 'DEBIT'),
+            'credit_cents_total': sum(r.values['amount_cents'] for r in jl_recs if r.values['side'] == 'CREDIT'),
+        }
     if not apply:
         if not report['issues']:
             conn.execute('SAVEPOINT canonical_import_preview')
