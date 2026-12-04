@@ -38,7 +38,7 @@ jobs:
           php-version: '8.2'
           extensions: pdo_pgsql, mbstring
       - name: Install Python dependencies
-        run: python -m pip install -r database/requirements.txt "sqlalchemy[asyncio]>=2.0.0" "asyncpg>=0.29.0" pytest pytest-asyncio
+        run: python -m pip install -r database/requirements.txt "sqlalchemy[asyncio]>=2.0.0" "asyncpg>=0.29.0" fastapi httpx pyjwt pytest pytest-asyncio
       - name: Install Express, GraphQL, and PHP canonical dependencies
         run: |
           npm --prefix js-ddd-inventory install --no-audit --no-fund --ignore-scripts
