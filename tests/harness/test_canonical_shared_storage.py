@@ -974,3 +974,186 @@ echo json_encode([
         with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
             admin.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
             admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(app_role)))
+
+
+@pytest.mark.asyncio
+async def test_extended_feature_stores_0004_cross_backend_under_forced_rls():
+    """Verify all 4 backends share migration 0004 extended feature stores under forced RLS."""
+    admin_dsn = os.getenv('CANONICAL_SCHEMA_TEST_DATABASE_URL')
+    if not admin_dsn:
+        pytest.skip('Set CANONICAL_SCHEMA_TEST_DATABASE_URL for PostgreSQL shared-storage tests')
+
+    if not (PYTHON_REPO / 'src/infrastructure/canonical/extended_features_repository.py').exists():
+        pytest.skip('python-ddd-inventory canonical extended_features_repository not checked out')
+
+    suffix = uuid.uuid4().hex[:12]
+    schema = f'canonical_ext_{suffix}'
+    app_role = f'canonical_ext_app_{suffix}'
+    app_pass = f'pass_{suffix}'
+
+    with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+        with admin.transaction():
+            run(admin, 'apply', schema)
+        admin.execute(
+            sql.SQL('CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS').format(
+                sql.Identifier(app_role),
+                sql.Literal(app_pass),
+            )
+        )
+        admin.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(app_role)))
+        admin.execute(
+            sql.SQL('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}').format(
+                sql.Identifier(schema),
+                sql.Identifier(app_role),
+            )
+        )
+
+    app_dsn = _replace_dsn_credentials(admin_dsn, app_role, app_pass)
+
+    try:
+        # 1. Python: seed tenants/locations/variants + accounting period, 2 FIFO cost layers, lot, serial, kit, supplier/PO, transfer
+        sys.path.insert(0, str(PYTHON_REPO))
+        try:
+            from sqlalchemy.ext.asyncio import create_async_engine
+            from src.infrastructure.canonical.catalog_stock_repository import CanonicalCatalogStockRepository
+            from src.infrastructure.canonical.extended_features_repository import CanonicalExtendedFeaturesRepository
+        finally:
+            if sys.path and sys.path[0] == str(PYTHON_REPO):
+                sys.path.pop(0)
+
+        engine = create_async_engine(_to_asyncpg_dsn(app_dsn))
+        try:
+            cs = CanonicalCatalogStockRepository(engine, schema=schema)
+            await cs.ensure_tenant_and_location('tenant-alpha', 'Alpha Co', 'loc-1', 'Main')
+            await cs.ensure_tenant_and_location('tenant-alpha', 'Alpha Co', 'loc-2', 'Overflow')
+            await cs.ensure_tenant_and_location('tenant-beta', 'Beta Co', 'loc-1', 'Beta')
+            await cs.upsert_product_and_variant('tenant-alpha', 'p-1', 'Widget', 'v-comp', 'SKU-COMP', 'Widget', 500, 'USD')
+            await cs.upsert_product_and_variant('tenant-alpha', 'p-2', 'Widget Kit', 'v-kit', 'SKU-KIT', 'Widget Kit', 900, 'USD')
+
+            ext = CanonicalExtendedFeaturesRepository(engine, schema=schema)
+            p_q4 = await ext.create_accounting_period('tenant-alpha', 'per-q4', '2026 Q4', '2026-10-01', '2026-12-31')
+            assert p_q4.status == 'OPEN'
+
+            await ext.add_cost_layer('tenant-alpha', 'cl-1', 'v-comp', 'loc-1', 4, 100, currency='USD', method='FIFO')
+            await ext.add_cost_layer('tenant-alpha', 'cl-2', 'v-comp', 'loc-1', 5, 200, currency='USD', method='FIFO')
+
+            lot = await ext.upsert_lot('tenant-alpha', 'lot-1', 'v-comp', 'loc-1', 'LOT-001', 9)
+            assert lot.lot_number == 'LOT-001'
+            sn = await ext.register_serial('tenant-alpha', 'sn-1', 'v-comp', 'SN-001', location_id='loc-1', lot_id='lot-1', unit_cost_cents=100, currency='USD')
+            assert sn.serial_number == 'SN-001'
+
+            await ext.set_kit_component('tenant-alpha', 'v-kit', 'v-comp', 2)
+            sup = await ext.upsert_supplier('tenant-alpha', 'sup-1', 'SUP-1', 'Acme Supply', email='ORDERS@Acme.Test')
+            assert sup.email == 'orders@acme.test'
+
+            po = await ext.create_purchase_order(
+                'tenant-alpha', 'po-1', 'sup-1', 'loc-1', 'PO-100', 'USD',
+                [{'id': 'pol-1', 'variant_id': 'v-comp', 'ordered_quantity': 10, 'unit_cost_cents': 150}],
+            )
+            assert po.status == 'SUBMITTED' and len(po.lines) == 1
+
+            tr = await ext.create_transfer(
+                'tenant-alpha', 'tr-1', 'loc-1', 'loc-2',
+                [{'id': 'tl-1', 'variant_id': 'v-comp', 'quantity': 5}],
+            )
+            assert tr.status == 'IN_TRANSIT'
+        finally:
+            await engine.dispose()
+
+        # 2. Express: consume 6 units FIFO (4*100 + 2*200 = 800c), partial-receive PO (4/10), read SN-001, verify tenant-beta isolation
+        express_script = r"""
+import { Pool } from 'pg';
+import { CanonicalExtendedFeaturesRepository } from './src/infrastructure/canonical/CanonicalExtendedFeaturesRepository';
+(async () => {
+  const pool = new Pool({ connectionString: process.env.APP_DSN });
+  const repo = new CanonicalExtendedFeaturesRepository(pool, process.env.CANONICAL_SCHEMA);
+  try {
+    const consumed = await repo.consumeCostLayers({
+      tenantId: 'tenant-alpha', variantId: 'v-comp', locationId: 'loc-1', quantity: 6, method: 'FIFO',
+    });
+    const poPartial = await repo.receivePurchaseOrderLine('tenant-alpha', 'po-1', 'v-comp', 4);
+    const sn = await repo.getSerialByNumber('tenant-alpha', 'SN-001');
+    const betaSn = await repo.getSerialByNumber('tenant-beta', 'SN-001');
+    const betaPo = await repo.getPurchaseOrder('tenant-beta', 'po-1');
+    console.log(JSON.stringify({ consumed, poPartial, sn, betaSn, betaPo }));
+  } finally {
+    await pool.end();
+  }
+})();
+"""
+        exp_out = _run_node_ts(EXPRESS_REPO, express_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        assert exp_out['consumed']['totalCostCents'] == 800
+        assert len(exp_out['consumed']['allocations']) == 2
+        assert exp_out['poPartial']['status'] == 'PARTIALLY_RECEIVED'
+        assert exp_out['sn']['id'] == 'sn-1'
+        assert exp_out['betaSn'] is None and exp_out['betaPo'] is None
+
+        # 3. GraphQL: receive remaining PO (6/10 -> RECEIVED), receive transfer (5/5 -> RECEIVED), list kit, close period
+        gql_script = r"""
+import { Pool } from 'pg';
+import { CanonicalExtendedFeaturesRepository } from './src/infrastructure/canonical/CanonicalExtendedFeaturesRepository';
+(async () => {
+  const pool = new Pool({ connectionString: process.env.APP_DSN });
+  const repo = new CanonicalExtendedFeaturesRepository(pool, process.env.CANONICAL_SCHEMA);
+  try {
+    const poDone = await repo.receivePurchaseOrderLine('tenant-alpha', 'po-1', 'v-comp', 6);
+    const trDone = await repo.receiveTransferLine('tenant-alpha', 'tr-1', 'v-comp', 5);
+    const kit = await repo.listKitComponents('tenant-alpha', 'v-kit');
+    const closed = await repo.closeAccountingPeriod('tenant-alpha', 'per-q4', 'u-cfo');
+    console.log(JSON.stringify({ poDone, trDone, kit, closed }));
+  } finally {
+    await pool.end();
+  }
+})();
+"""
+        gql_out = _run_node_ts(GQL_REPO, gql_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        assert gql_out['poDone']['status'] == 'RECEIVED'
+        assert gql_out['trDone']['status'] == 'RECEIVED'
+        assert len(gql_out['kit']) == 1 and gql_out['kit'][0]['quantity'] == '2.000000'
+        assert gql_out['closed']['status'] == 'CLOSED' and gql_out['closed']['closedBy'] == 'u-cfo'
+
+        # 4. PHP: verify closed period, RECEIVED PO & transfer, consume remaining 3 units (3*200=600c), and verify insufficient error
+        pdo_dsn, pdo_user, pdo_pass = _to_pdo_dsn(app_dsn)
+        php_code = r"""
+require 'vendor/autoload.php';
+use InventoryApp\Infrastructure\Canonical\CanonicalExtendedFeaturesRepository;
+use InventoryApp\Infrastructure\Canonical\InsufficientCostLayersException;
+
+$pdo = new PDO(getenv('PDO_DSN'), getenv('PDO_USER'), getenv('PDO_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$repo = new CanonicalExtendedFeaturesRepository($pdo, getenv('CANONICAL_SCHEMA'));
+
+$period = $repo->getAccountingPeriod('tenant-alpha', 'per-q4');
+$po = $repo->getPurchaseOrder('tenant-alpha', 'po-1');
+$tr = $repo->getTransfer('tenant-alpha', 'tr-1');
+$consumed = $repo->consumeCostLayers('tenant-alpha', 'v-comp', 'loc-1', 3, 'FIFO');
+
+$insufficientThrown = false;
+try {
+    $repo->consumeCostLayers('tenant-alpha', 'v-comp', 'loc-1', 1, 'FIFO');
+} catch (InsufficientCostLayersException $e) {
+    $insufficientThrown = true;
+}
+
+echo json_encode([
+    'period' => $period,
+    'po' => $po,
+    'tr' => $tr,
+    'consumed' => $consumed,
+    'insufficientThrown' => $insufficientThrown,
+]) . "\n";
+"""
+        php_out = _run_php(
+            PHP_REPO,
+            php_code,
+            {'PDO_DSN': pdo_dsn, 'PDO_USER': pdo_user, 'PDO_PASS': pdo_pass, 'CANONICAL_SCHEMA': schema},
+        )
+        assert php_out['period']['status'] == 'CLOSED'
+        assert php_out['po']['status'] == 'RECEIVED'
+        assert php_out['tr']['status'] == 'RECEIVED'
+        assert php_out['consumed']['totalCostCents'] == 600
+        assert php_out['insufficientThrown'] is True
+
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+            admin.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(app_role)))
