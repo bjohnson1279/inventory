@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -62,8 +63,15 @@ def _to_pdo_dsn(dsn: str) -> tuple[str, str, str]:
 
 
 def _run_node_ts(repo_dir: Path, script_ts: str, env: dict[str, str]) -> dict:
+    ts_node_js = repo_dir / 'node_modules' / 'ts-node' / 'dist' / 'bin.js'
+    node_bin = shutil.which('node')
+    if node_bin and ts_node_js.exists():
+        cmd = [node_bin, str(ts_node_js), '--transpile-only', '-e', script_ts]
+    else:
+        npx_bin = shutil.which('npx.cmd') or shutil.which('npx') or 'npx'
+        cmd = [npx_bin, 'ts-node', '--transpile-only', '-e', script_ts]
     proc = subprocess.run(
-        ['npx', 'ts-node', '--transpile-only', '-e', script_ts],
+        cmd,
         cwd=str(repo_dir),
         env={**os.environ, **env},
         capture_output=True,
@@ -79,8 +87,15 @@ def _run_node_ts(repo_dir: Path, script_ts: str, env: dict[str, str]) -> dict:
 
 
 def _run_php(repo_dir: Path, php_code: str, env: dict[str, str]) -> dict:
+    php_bin = shutil.which('php') or 'php'
+    cmd = [php_bin]
+    if os.name == 'nt':
+        ext_dir = Path(php_bin).resolve().parent / 'ext'
+        if ext_dir.is_dir():
+            cmd.extend(['-d', f'extension_dir={ext_dir}', '-d', 'extension=pdo_pgsql', '-d', 'extension=mbstring'])
+    cmd.extend(['-r', php_code])
     proc = subprocess.run(
-        ['php', '-r', php_code],
+        cmd,
         cwd=str(repo_dir),
         env={**os.environ, **env},
         capture_output=True,
@@ -1154,6 +1169,316 @@ echo json_encode([
         assert php_out['insufficientThrown'] is True
 
     finally:
+        with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+            admin.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(app_role)))
+
+
+@pytest.mark.asyncio
+async def test_extended_feature_http_0004_cross_backend_under_forced_rls():
+    """Verify all 17 migration 0004 HTTP routes across Python, Express, GraphQL, and PHP on PostgreSQL 16 under forced RLS."""
+    admin_dsn = os.getenv('CANONICAL_SCHEMA_TEST_DATABASE_URL')
+    if not admin_dsn:
+        pytest.skip('Set CANONICAL_SCHEMA_TEST_DATABASE_URL for PostgreSQL shared-storage tests')
+
+    if not (PYTHON_REPO / 'src/presentation/canonical_router.py').exists():
+        pytest.skip('python-ddd-inventory canonical_router not checked out')
+
+    suffix = uuid.uuid4().hex[:12]
+    schema = f'canonical_http04_{suffix}'
+    app_role = f'canonical_http04_app_{suffix}'
+    app_pass = f'pass_{suffix}'
+    jwt_secret = f'canonical_http04_secret_{suffix}'
+
+    with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+        with admin.transaction():
+            run(admin, 'apply', schema)
+        admin.execute(
+            sql.SQL('CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS').format(
+                sql.Identifier(app_role),
+                sql.Literal(app_pass),
+            )
+        )
+        admin.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(app_role)))
+        admin.execute(
+            sql.SQL('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}').format(
+                sql.Identifier(schema),
+                sql.Identifier(app_role),
+            )
+        )
+
+    app_dsn = _replace_dsn_credentials(admin_dsn, app_role, app_pass)
+
+    import jwt as pyjwt
+    import httpx
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse
+
+    token_alpha = pyjwt.encode(
+        {'sub': 'u-admin', 'tenantId': 'tenant-alpha', 'roles': ['ADMIN'], 'jti': 's-1', 'ver': 1},
+        jwt_secret,
+        algorithm='HS256',
+    )
+    token_beta = pyjwt.encode(
+        {'sub': 'u-admin', 'tenantId': 'tenant-beta', 'roles': ['ADMIN'], 'jti': 's-2', 'ver': 1},
+        jwt_secret,
+        algorithm='HS256',
+    )
+
+    old_env = {k: os.environ.get(k) for k in ('STORAGE_MODE', 'CANONICAL_SCHEMA', 'CANONICAL_DATABASE_URL', 'JWT_SECRET')}
+    os.environ['STORAGE_MODE'] = 'canonical'
+    os.environ['CANONICAL_SCHEMA'] = schema
+    os.environ['CANONICAL_DATABASE_URL'] = app_dsn
+    os.environ['JWT_SECRET'] = jwt_secret
+
+    try:
+        # 1. Python FastAPI canonical_router: seed tenants, locations, variants + all 0004 write endpoints
+        sys.path.insert(0, str(PYTHON_REPO))
+        try:
+            from src.infrastructure.canonical.runtime import dispose_canonical_runtime
+            from src.presentation.canonical_router import router as py_canonical_router
+        finally:
+            if sys.path and sys.path[0] == str(PYTHON_REPO):
+                sys.path.pop(0)
+
+        py_app = FastAPI()
+
+        @py_app.middleware('http')
+        async def _py_auth(request: Request, call_next):
+            auth = request.headers.get('Authorization', '')
+            if auth.startswith('Bearer '):
+                try:
+                    request.state.claims = pyjwt.decode(auth[7:], jwt_secret, algorithms=['HS256'])
+                except Exception:
+                    return JSONResponse({'detail': 'Invalid token'}, status_code=401)
+            return await call_next(request)
+
+        py_app.include_router(py_canonical_router)
+
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=py_app), base_url='http://py.test') as client:
+                h_alpha = {'Authorization': f'Bearer {token_alpha}'}
+                h_beta = {'Authorization': f'Bearer {token_beta}'}
+
+                assert (await client.post('/api/v1/canonical/tenants', headers=h_alpha, json={'name': 'Alpha Co', 'locationId': 'loc-1', 'locationName': 'Main'})).status_code == 200
+                assert (await client.post('/api/v1/canonical/tenants', headers=h_alpha, json={'name': 'Alpha Co', 'locationId': 'loc-2', 'locationName': 'Overflow'})).status_code == 200
+                assert (await client.post('/api/v1/canonical/tenants', headers=h_beta, json={'name': 'Beta Co', 'locationId': 'loc-1', 'locationName': 'Beta'})).status_code == 200
+
+                assert (await client.post('/api/v1/canonical/catalog/variants', headers=h_alpha, json={
+                    'productId': 'p-1', 'productName': 'Widget', 'variantId': 'v-comp', 'sku': 'SKU-COMP', 'priceCents': 500, 'currency': 'USD',
+                })).status_code == 200
+                assert (await client.post('/api/v1/canonical/catalog/variants', headers=h_alpha, json={
+                    'productId': 'p-2', 'productName': 'Widget Kit', 'variantId': 'v-kit', 'sku': 'SKU-KIT', 'priceCents': 900, 'currency': 'USD',
+                })).status_code == 200
+
+                r_per = await client.post('/api/v1/canonical/periods', headers=h_alpha, json={
+                    'id': 'per-http-q4', 'name': '2026 Q4', 'startDate': '2026-10-01', 'endDate': '2026-12-31',
+                })
+                assert r_per.status_code == 200 and r_per.json()['status'] == 'OPEN'
+
+                assert (await client.post('/api/v1/canonical/cost-layers', headers=h_alpha, json={
+                    'id': 'cl-http-1', 'variantId': 'v-comp', 'locationId': 'loc-1', 'quantity': 4, 'unitCostCents': 100, 'currency': 'USD', 'method': 'FIFO',
+                })).status_code == 200
+                assert (await client.post('/api/v1/canonical/cost-layers', headers=h_alpha, json={
+                    'id': 'cl-http-2', 'variantId': 'v-comp', 'locationId': 'loc-1', 'quantity': 5, 'unitCostCents': 200, 'currency': 'USD', 'method': 'FIFO',
+                })).status_code == 200
+
+                r_lot = await client.post('/api/v1/canonical/lots', headers=h_alpha, json={
+                    'id': 'lot-http-1', 'variantId': 'v-comp', 'locationId': 'loc-1', 'lotNumber': 'LOT-HTTP-001', 'quantity': 9,
+                })
+                assert r_lot.status_code == 200 and r_lot.json()['lot_number'] == 'LOT-HTTP-001'
+
+                r_sn = await client.post('/api/v1/canonical/serials', headers=h_alpha, json={
+                    'id': 'sn-http-1', 'variantId': 'v-comp', 'serialNumber': 'SN-HTTP-001', 'locationId': 'loc-1', 'lotId': 'lot-http-1', 'unitCostCents': 100, 'currency': 'USD',
+                })
+                assert r_sn.status_code == 200 and r_sn.json()['serial_number'] == 'SN-HTTP-001'
+
+                assert (await client.post('/api/v1/canonical/kits/components', headers=h_alpha, json={
+                    'kitVariantId': 'v-kit', 'componentVariantId': 'v-comp', 'quantity': 2,
+                })).status_code == 200
+
+                r_sup = await client.post('/api/v1/canonical/suppliers', headers=h_alpha, json={
+                    'id': 'sup-http-1', 'code': 'SUP-HTTP-1', 'name': 'Acme Supply', 'email': 'ORDERS@Acme.Test',
+                })
+                assert r_sup.status_code == 200 and r_sup.json()['email'] == 'orders@acme.test'
+
+                r_po = await client.post('/api/v1/canonical/purchase-orders', headers=h_alpha, json={
+                    'id': 'po-http-1', 'supplierId': 'sup-http-1', 'locationId': 'loc-1', 'poNumber': 'PO-HTTP-100', 'currency': 'USD',
+                    'lines': [{'id': 'pol-http-1', 'variant_id': 'v-comp', 'ordered_quantity': 10, 'unit_cost_cents': 150}],
+                })
+                assert r_po.status_code == 200 and r_po.json()['status'] == 'SUBMITTED'
+
+                r_tr = await client.post('/api/v1/canonical/transfers', headers=h_alpha, json={
+                    'id': 'tr-http-1', 'fromLocationId': 'loc-1', 'toLocationId': 'loc-2',
+                    'lines': [{'id': 'tl-http-1', 'variant_id': 'v-comp', 'quantity': 5}],
+                })
+                assert r_tr.status_code == 200 and r_tr.json()['status'] == 'IN_TRANSIT'
+        finally:
+            await dispose_canonical_runtime()
+
+        # 2. Express/Fastify canonicalRoutes: FIFO consume 6 (800c), partial receive PO (4/10), read serial, verify tenant-beta 404
+        express_http_script = r"""
+import fastify from 'fastify';
+import jwt from 'jsonwebtoken';
+import canonicalRoutes from './src/infrastructure/http/routes/canonical.routes';
+import { closeCanonicalRuntime } from './src/infrastructure/canonical/CanonicalStorageRuntime';
+
+(async () => {
+  const app = fastify();
+  app.addHook('preHandler', async (req: any) => {
+    const auth = req.headers.authorization || '';
+    if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+      req.user = jwt.verify(auth.slice(7), process.env.JWT_SECRET!, { algorithms: ['HS256'] });
+    }
+  });
+  app.register(canonicalRoutes, { prefix: '/api/v1/canonical' });
+  const addr = await app.listen({ port: 0, host: '127.0.0.1' });
+  try {
+    const hAlpha = { Authorization: `Bearer ${process.env.TOKEN_ALPHA}`, 'Content-Type': 'application/json' };
+    const hBeta = { Authorization: `Bearer ${process.env.TOKEN_BETA}` };
+
+    const consumed = await (await fetch(`${addr}/api/v1/canonical/cost-layers/consume`, {
+      method: 'POST', headers: hAlpha,
+      body: JSON.stringify({ variantId: 'v-comp', locationId: 'loc-1', quantity: 6, method: 'FIFO' }),
+    })).json();
+    const poPartial = await (await fetch(`${addr}/api/v1/canonical/purchase-orders/po-http-1/receive`, {
+      method: 'POST', headers: hAlpha,
+      body: JSON.stringify({ variantId: 'v-comp', quantity: 4 }),
+    })).json();
+    const sn = await (await fetch(`${addr}/api/v1/canonical/serials/SN-HTTP-001`, { headers: hAlpha })).json();
+    const betaSnStatus = (await fetch(`${addr}/api/v1/canonical/serials/SN-HTTP-001`, { headers: hBeta })).status;
+    const betaPoStatus = (await fetch(`${addr}/api/v1/canonical/purchase-orders/po-http-1`, { headers: hBeta })).status;
+    console.log(JSON.stringify({ consumed, poPartial, sn, betaSnStatus, betaPoStatus }));
+  } finally {
+    await app.close();
+    await closeCanonicalRuntime();
+  }
+})();
+"""
+        exp_out = _run_node_ts(
+            EXPRESS_REPO,
+            express_http_script,
+            {
+                'STORAGE_MODE': 'canonical',
+                'CANONICAL_SCHEMA': schema,
+                'CANONICAL_DATABASE_URL': app_dsn,
+                'JWT_SECRET': jwt_secret,
+                'TOKEN_ALPHA': token_alpha,
+                'TOKEN_BETA': token_beta,
+            },
+        )
+        assert exp_out['consumed']['totalCostCents'] == 800
+        assert len(exp_out['consumed']['allocations']) == 2
+        assert exp_out['poPartial']['status'] == 'PARTIALLY_RECEIVED'
+        assert exp_out['sn']['id'] == 'sn-http-1'
+        assert exp_out['betaSnStatus'] == 404 and exp_out['betaPoStatus'] == 404
+
+        # 3. GraphQL Express createCanonicalRouter: receive remaining PO (6/10), receive transfer (5/5), list kit, close period
+        gql_http_script = r"""
+import express from 'express';
+import http from 'http';
+import { createCanonicalRouter } from './src/infrastructure/http/canonicalRouter';
+import { closeCanonicalRuntime } from './src/infrastructure/canonical/CanonicalStorageRuntime';
+
+(async () => {
+  const app = express();
+  app.use('/api/v1/canonical', createCanonicalRouter());
+  const server = await new Promise<http.Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const port = (server.address() as any).port;
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const hAlpha = { Authorization: `Bearer ${process.env.TOKEN_ALPHA}`, 'Content-Type': 'application/json' };
+    const poDone = await (await fetch(`${base}/api/v1/canonical/purchase-orders/po-http-1/receive`, {
+      method: 'POST', headers: hAlpha,
+      body: JSON.stringify({ variantId: 'v-comp', quantity: 6 }),
+    })).json();
+    const trDone = await (await fetch(`${base}/api/v1/canonical/transfers/tr-http-1/receive`, {
+      method: 'POST', headers: hAlpha,
+      body: JSON.stringify({ variantId: 'v-comp', quantity: 5 }),
+    })).json();
+    const kit = await (await fetch(`${base}/api/v1/canonical/kits/v-kit/components`, { headers: hAlpha })).json();
+    const closed = await (await fetch(`${base}/api/v1/canonical/periods/per-http-q4/close`, {
+      method: 'POST', headers: hAlpha,
+      body: JSON.stringify({ closedBy: 'u-cfo' }),
+    })).json();
+    console.log(JSON.stringify({ poDone, trDone, kit, closed }));
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await closeCanonicalRuntime();
+  }
+})();
+"""
+        gql_out = _run_node_ts(
+            GQL_REPO,
+            gql_http_script,
+            {
+                'STORAGE_MODE': 'canonical',
+                'CANONICAL_SCHEMA': schema,
+                'CANONICAL_DATABASE_URL': app_dsn,
+                'JWT_SECRET': jwt_secret,
+                'TOKEN_ALPHA': token_alpha,
+            },
+        )
+        assert gql_out['poDone']['status'] == 'RECEIVED'
+        assert gql_out['trDone']['status'] == 'RECEIVED'
+        assert len(gql_out['kit']) == 1 and gql_out['kit'][0]['quantity'] == '2.000000'
+        assert gql_out['closed']['status'] == 'CLOSED' and gql_out['closed']['closedBy'] == 'u-cfo'
+
+        # 4. PHP CanonicalHttpHandler: read closed period, RECEIVED PO & transfer, consume remaining 3 (600c), verify 409 & beta 404
+        php_http_code = r"""
+require 'vendor/autoload.php';
+use InventoryApp\Infrastructure\Canonical\CanonicalHttpHandler;
+
+$hAlpha = ['Authorization' => 'Bearer ' . getenv('TOKEN_ALPHA')];
+$hBeta  = ['Authorization' => 'Bearer ' . getenv('TOKEN_BETA')];
+
+$period = CanonicalHttpHandler::handle('GET', '/api/v1/canonical/periods/per-http-q4', $hAlpha, []);
+$betaPeriod = CanonicalHttpHandler::handle('GET', '/api/v1/canonical/periods/per-http-q4', $hBeta, []);
+$po = CanonicalHttpHandler::handle('GET', '/api/v1/canonical/purchase-orders/po-http-1', $hAlpha, []);
+$tr = CanonicalHttpHandler::handle('GET', '/api/v1/canonical/transfers/tr-http-1', $hAlpha, []);
+$consumed = CanonicalHttpHandler::handle('POST', '/api/v1/canonical/cost-layers/consume', $hAlpha, [
+    'variantId' => 'v-comp', 'locationId' => 'loc-1', 'quantity' => 3, 'method' => 'FIFO',
+]);
+$overConsume = CanonicalHttpHandler::handle('POST', '/api/v1/canonical/cost-layers/consume', $hAlpha, [
+    'variantId' => 'v-comp', 'locationId' => 'loc-1', 'quantity' => 1, 'method' => 'FIFO',
+]);
+
+echo json_encode([
+    'period' => $period,
+    'betaPeriod' => $betaPeriod['status'],
+    'po' => $po,
+    'tr' => $tr,
+    'consumed' => $consumed,
+    'overConsume' => $overConsume['status'],
+]) . "\n";
+"""
+        php_out = _run_php(
+            PHP_REPO,
+            php_http_code,
+            {
+                'STORAGE_MODE': 'canonical',
+                'CANONICAL_SCHEMA': schema,
+                'CANONICAL_DATABASE_URL': app_dsn,
+                'JWT_SECRET': jwt_secret,
+                'TOKEN_ALPHA': token_alpha,
+                'TOKEN_BETA': token_beta,
+            },
+        )
+        assert php_out['period']['status'] == 200 and php_out['period']['body']['status'] == 'CLOSED'
+        assert php_out['betaPeriod'] == 404
+        assert php_out['po']['status'] == 200 and php_out['po']['body']['status'] == 'RECEIVED'
+        assert php_out['tr']['status'] == 200 and php_out['tr']['body']['status'] == 'RECEIVED'
+        assert php_out['consumed']['status'] == 200 and php_out['consumed']['body']['totalCostCents'] == 600
+        assert php_out['overConsume'] == 409
+
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
             admin.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
             admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(app_role)))
