@@ -491,3 +491,174 @@ echo json_encode([
         with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
             admin.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
             admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(app_role)))
+
+
+@pytest.mark.asyncio
+async def test_identity_and_rbac_cross_backend_under_forced_rls():
+    """Verify all 4 backends share canonical Identity & RBAC (migrations 0001+0003) under forced RLS."""
+    admin_dsn = os.getenv('CANONICAL_SCHEMA_TEST_DATABASE_URL')
+    if not admin_dsn:
+        pytest.skip('Set CANONICAL_SCHEMA_TEST_DATABASE_URL for PostgreSQL shared-storage tests')
+
+    if not (PYTHON_REPO / 'src/infrastructure/canonical/identity_repository.py').exists():
+        pytest.skip('python-ddd-inventory canonical identity repository not checked out')
+
+    suffix = uuid.uuid4().hex[:12]
+    schema = f'canonical_id_{suffix}'
+    app_role = f'canonical_id_app_{suffix}'
+    app_pass = f'pass_{suffix}'
+
+    with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+        with admin.transaction():
+            run(admin, 'apply', schema)
+        admin.execute(
+            sql.SQL('CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS').format(
+                sql.Identifier(app_role),
+                sql.Literal(app_pass),
+            )
+        )
+        admin.execute(sql.SQL('GRANT USAGE ON SCHEMA {} TO {}').format(sql.Identifier(schema), sql.Identifier(app_role)))
+        admin.execute(
+            sql.SQL('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {} TO {}').format(
+                sql.Identifier(schema),
+                sql.Identifier(app_role),
+            )
+        )
+
+    app_dsn = _replace_dsn_credentials(admin_dsn, app_role, app_pass)
+
+    try:
+        # 1. Python: seed tenant-alpha, permissions, roles, user (normalized email), assign role-editor
+        sys.path.insert(0, str(PYTHON_REPO))
+        try:
+            from sqlalchemy.ext.asyncio import create_async_engine
+            from src.infrastructure.canonical.identity_repository import CanonicalIdentityRepository
+        finally:
+            if sys.path and sys.path[0] == str(PYTHON_REPO):
+                sys.path.pop(0)
+
+        engine = create_async_engine(_to_asyncpg_dsn(app_dsn))
+        try:
+            py_id = CanonicalIdentityRepository(engine, schema=schema)
+            t_alpha = await py_id.upsert_tenant('tenant-alpha', 'Alpha Co', {'region': 'us-west'})
+            assert t_alpha.id == 'tenant-alpha' and t_alpha.source_metadata == {'region': 'us-west'}
+
+            for perm in ('inventory:read', 'inventory:write', 'audit:read'):
+                await py_id.upsert_permission('tenant-alpha', perm)
+            await py_id.upsert_role('tenant-alpha', 'role-editor', 'Editor')
+            await py_id.upsert_role('tenant-alpha', 'role-auditor', 'Auditor')
+            await py_id.grant_permission_to_role('tenant-alpha', 'role-editor', 'inventory:read')
+            await py_id.grant_permission_to_role('tenant-alpha', 'role-editor', 'inventory:write')
+            await py_id.grant_permission_to_role('tenant-alpha', 'role-auditor', 'audit:read')
+
+            u1 = await py_id.create_user(
+                'tenant-alpha',
+                'u-alice',
+                '  ALICE@Example.COM ',
+                '$2b$12$canonicalhash',
+                display_name='Alice',
+                source_metadata={'origin': 'python'},
+            )
+            assert u1.email == 'alice@example.com' and u1.role == 'NONE' and u1.active is True
+
+            proj1 = await py_id.assign_role_to_user('tenant-alpha', 'u-alice', 'role-editor')
+            assert proj1 == 'role-editor'
+            assert await py_id.has_permission('tenant-alpha', 'u-alice', 'inventory:write') is True
+            assert await py_id.has_permission('tenant-alpha', 'u-alice', 'audit:read') is False
+        finally:
+            await engine.dispose()
+
+        # 2. Express: read u-alice by mixed-case email, assign second role (-> MULTIPLE), verify RLS isolation
+        express_script = r"""
+import { Pool } from 'pg';
+import { CanonicalIdentityRepository } from './src/infrastructure/canonical/CanonicalIdentityRepository';
+(async () => {
+  const pool = new Pool({ connectionString: process.env.APP_DSN });
+  const repo = new CanonicalIdentityRepository(pool, process.env.CANONICAL_SCHEMA);
+  try {
+    const byEmail = await repo.getUserByEmail('tenant-alpha', 'ALICE@example.com');
+    const projected = await repo.assignRoleToUser('tenant-alpha', 'u-alice', 'role-auditor');
+    const canWrite = await repo.hasPermission('tenant-alpha', 'u-alice', 'inventory:write');
+    const canAudit = await repo.hasPermission('tenant-alpha', 'u-alice', 'audit:read');
+    const betaUser = await repo.getUserByEmail('tenant-beta', 'alice@example.com');
+    const betaPerms = await repo.listRolePermissions('tenant-beta', 'role-editor');
+    console.log(JSON.stringify({ byEmail, projected, canWrite, canAudit, betaUser, betaPerms }));
+  } finally {
+    await pool.end();
+  }
+})();
+"""
+        exp_out = _run_node_ts(EXPRESS_REPO, express_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        assert exp_out['byEmail']['id'] == 'u-alice' and exp_out['byEmail']['role'] == 'role-editor'
+        assert exp_out['projected'] == 'MULTIPLE'
+        assert exp_out['canWrite'] is True and exp_out['canAudit'] is True
+        assert exp_out['betaUser'] is None and exp_out['betaPerms'] == []
+
+        # 3. GraphQL: inspect full UserAuthorization, revoke role-editor (-> role-auditor), verify write denied
+        gql_script = r"""
+import { Pool } from 'pg';
+import { CanonicalIdentityRepository } from './src/infrastructure/canonical/CanonicalIdentityRepository';
+(async () => {
+  const pool = new Pool({ connectionString: process.env.APP_DSN });
+  const repo = new CanonicalIdentityRepository(pool, process.env.CANONICAL_SCHEMA);
+  try {
+    const authBefore = await repo.getUserAuthorization('tenant-alpha', 'u-alice');
+    const revoked = await repo.revokeRoleFromUser('tenant-alpha', 'u-alice', 'role-editor');
+    const canWriteAfter = await repo.hasPermission('tenant-alpha', 'u-alice', 'inventory:write');
+    const canAuditAfter = await repo.hasPermission('tenant-alpha', 'u-alice', 'audit:read');
+    console.log(JSON.stringify({ authBefore, revoked, canWriteAfter, canAuditAfter }));
+  } finally {
+    await pool.end();
+  }
+})();
+"""
+        gql_out = _run_node_ts(GQL_REPO, gql_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        assert gql_out['authBefore']['user']['role'] == 'MULTIPLE'
+        assert [r['id'] for r in gql_out['authBefore']['roles']] == ['role-auditor', 'role-editor']
+        assert gql_out['authBefore']['permissions'] == ['audit:read', 'inventory:read', 'inventory:write']
+        assert gql_out['revoked'] == {'removed': True, 'projectedRole': 'role-auditor'}
+        assert gql_out['canWriteAfter'] is False and gql_out['canAuditAfter'] is True
+
+        # 4. PHP: create tenant-beta with SAME email (per-tenant uniqueness), deactivate u-alice in tenant-alpha,
+        #         and verify inactive user is denied even with active user_roles membership
+        pdo_dsn, pdo_user, pdo_pass = _to_pdo_dsn(app_dsn)
+        php_code = r"""
+require 'vendor/autoload.php';
+use InventoryApp\Infrastructure\Canonical\CanonicalIdentityRepository;
+$pdo = new PDO(getenv('PDO_DSN'), getenv('PDO_USER'), getenv('PDO_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$schema = getenv('CANONICAL_SCHEMA');
+$repo = new CanonicalIdentityRepository($pdo, $schema);
+
+$betaTenant = $repo->upsertTenant('tenant-beta', 'Beta Co');
+$betaAlice = $repo->createUser('tenant-beta', 'u-alice', 'alice@example.com', '$2b$12$betahash', 'NONE', true, 'Beta Alice');
+$betaCanAudit = $repo->hasPermission('tenant-beta', 'u-alice', 'audit:read');
+
+$deactivated = $repo->setUserActive('tenant-alpha', 'u-alice', false);
+$alphaAuthAfter = $repo->getUserAuthorization('tenant-alpha', 'u-alice');
+$alphaCanAuditInactive = $repo->hasPermission('tenant-alpha', 'u-alice', 'audit:read');
+
+echo json_encode([
+    'betaTenant' => $betaTenant,
+    'betaAlice' => $betaAlice,
+    'betaCanAudit' => $betaCanAudit,
+    'deactivated' => $deactivated,
+    'alphaAuthAfter' => $alphaAuthAfter,
+    'alphaCanAuditInactive' => $alphaCanAuditInactive,
+]) . "\n";
+"""
+        php_out = _run_php(
+            PHP_REPO,
+            php_code,
+            {'PDO_DSN': pdo_dsn, 'PDO_USER': pdo_user, 'PDO_PASS': pdo_pass, 'CANONICAL_SCHEMA': schema},
+        )
+        assert php_out['betaTenant']['id'] == 'tenant-beta'
+        assert php_out['betaAlice']['email'] == 'alice@example.com' and php_out['betaAlice']['tenantId'] == 'tenant-beta'
+        assert php_out['betaCanAudit'] is False
+        assert php_out['deactivated']['active'] is False
+        assert [r['id'] for r in php_out['alphaAuthAfter']['roles']] == ['role-auditor']
+        assert php_out['alphaCanAuditInactive'] is False
+
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5) as admin:
+            admin.execute(sql.SQL('DROP SCHEMA IF EXISTS {} CASCADE').format(sql.Identifier(schema)))
+            admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(app_role)))
