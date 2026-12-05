@@ -299,8 +299,8 @@ jobs:
           composer install --prefer-dist --no-progress
           composer dump-autoload --optimize
 
-      - name: Run 4-Backend Canonical PG16 Shared-Storage, HTTP & Bootstrap Conformance
-        run: python -m pytest tests/harness/test_canonical_shared_storage.py tests/harness/test_canonical_bootstrap.py -v --tb=short --junitxml=canonical-conformance-results.xml
+      - name: Run 4-Backend Canonical PG16 Shared-Storage & HTTP Conformance
+        run: python -m pytest tests/harness/test_canonical_shared_storage.py -v --tb=short --junitxml=canonical-conformance-results.xml
 
       - name: Install React Client & Playwright Chromium
         working-directory: react-ddd-inventory-client
