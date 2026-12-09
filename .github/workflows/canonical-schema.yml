@@ -45,4 +45,4 @@ jobs:
           npm --prefix gql-ddd-inventory install --no-audit --no-fund --ignore-scripts
           composer --working-dir=php-ddd-inventory install --no-interaction --no-progress
       - name: Run canonical schema, import, and 4-backend shared-storage tests
-        run: python -m pytest tests/harness/test_canonical_schema.py tests/harness/test_canonical_import.py tests/harness/test_canonical_shared_storage.py -v
+        run: python -m pytest tests/harness/test_canonical_schema.py tests/harness/test_canonical_import.py tests/harness/test_canonical_shared_storage.py tests/harness/test_canonical_cycle_counts.py -v
