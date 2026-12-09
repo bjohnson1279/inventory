@@ -27,9 +27,10 @@ export function initTelemetry(options?: {
     options?.exporter ??
     (options?.enableConsole ? new ConsoleSpanExporter() : new InMemorySpanExporter());
 
-  const provider = new BasicTracerProvider();
-  provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
-  provider.register();
+  const provider = new BasicTracerProvider({
+    spanProcessors: [new SimpleSpanProcessor(exporter)],
+  });
+  trace.setGlobalTracerProvider(provider);
   activeProvider = provider;
 
   return {
