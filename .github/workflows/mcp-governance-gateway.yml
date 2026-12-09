@@ -1,0 +1,110 @@
+name: MCP Governance Gateway CI
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * *'
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'mcp-governance-gateway/**'
+      - '.github/workflows/mcp-governance-gateway.yml'
+  pull_request:
+    branches: [ "main" ]
+    paths:
+      - 'mcp-governance-gateway/**'
+      - '.github/workflows/mcp-governance-gateway.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gateway-unit-and-evals:
+    name: Gateway Typecheck, Unit Tests & Eval Harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for Merge Conflict Markers
+        run: |
+          if git grep -n -I -E '^(<{7}|={7}|>{7}|\|{7})([[:space:]]|$)' -- mcp-governance-gateway; then
+            echo "::error::Merge conflict markers detected in mcp-governance-gateway!"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: mcp-governance-gateway/package-lock.json
+
+      - name: Install dependencies
+        working-directory: mcp-governance-gateway
+        run: npm ci
+
+      - name: Typecheck & Build
+        working-directory: mcp-governance-gateway
+        run: |
+          npm run typecheck
+          npm run build
+
+      - name: Run Vitest Suite
+        working-directory: mcp-governance-gateway
+        run: npm test
+
+      - name: Run 15-Task Automated Eval Harness
+        working-directory: mcp-governance-gateway
+        run: |
+          npx tsx evals/runner.ts \
+            --dataset=evals/datasets/inventory-bench-v1.json \
+            --out=eval-report.json \
+            --markdown-out=eval-summary.md
+          cat eval-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Eval Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcp-gateway-eval-report
+          path: |
+            mcp-governance-gateway/eval-report.json
+            mcp-governance-gateway/eval-summary.md
+          retention-days: 14
+
+  docker-sandbox-smoke:
+    name: Docker Sandbox Build & Hardening Smoke Test
+    needs: [gateway-unit-and-evals]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build Non-Root Sandbox Base Image
+        run: |
+          docker build \
+            --target sandbox-base \
+            -f mcp-governance-gateway/docker/sandbox.Dockerfile \
+            -t inventory-mcp-sandbox:ci \
+            mcp-governance-gateway
+
+      - name: Verify Non-Root UID and Hardened Sandbox Execution
+        run: |
+          docker run --rm \
+            --user 10001:10001 \
+            --cap-drop=ALL \
+            --security-opt no-new-privileges:true \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --network none \
+            -v "${{ github.workspace }}:/workspace:ro" \
+            -w /workspace \
+            inventory-mcp-sandbox:ci \
+            bash -euo pipefail -c "test \"\$(id -u)\" -eq 10001 && python3 scripts/lint_schema_drift.py"
