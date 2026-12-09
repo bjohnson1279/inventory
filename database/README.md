@@ -1,7 +1,7 @@
 # Canonical database contract
 
 The parent repository owns the canonical PostgreSQL DDL in `migrations/`.
-The latest contract is **0004**. The SQL files are the physical source of truth;
+The latest contract is **0005**. The SQL files are the physical source of truth;
 backend ORM models must eventually map to these tables and columns explicitly.
 
 It creates the dedicated **`inventory`** schema alongside the existing `public`
@@ -180,7 +180,7 @@ docker compose -f docker-compose.yml -f docker-compose.canonical.yml up --build
 ```
 
 The one-shot `canonical-migrator` service runs `scripts/bootstrap_canonical_runtime.py` as
-the PostgreSQL administrator to apply `0001`–`0004`, provision the unprivileged
+the PostgreSQL administrator to apply `0001`–`0005`, provision the unprivileged
 `CANONICAL_RUNTIME_USER` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`), grant
 `USAGE` and table DML privileges on `CANONICAL_SCHEMA`, and verify zero physical drift
 before any backend starts.
