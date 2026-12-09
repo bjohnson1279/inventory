@@ -36,11 +36,11 @@ def install(store):
 
 def test_clean_install_repeat_and_physical_check(store):
     conn, schema = install(store)
-    assert run(conn, 'apply', schema)['applied'] == ['0001', '0002', '0003', '0004']
+    assert run(conn, 'apply', schema)['applied'] == ['0001', '0002', '0003', '0004', '0005']
     assert run(conn, 'check', schema)['pending'] == []
     select_schema(conn, schema)
     assert conn.execute('SELECT count(*) FROM products').fetchone()[0] == 2
-    assert conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] == 4
+    assert conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] == 5
 
 
 def test_upgrade_preserves_rows(store, tmp_path):
@@ -50,7 +50,7 @@ def test_upgrade_preserves_rows(store, tmp_path):
     run(conn, 'apply', schema, tmp_path)
     select_schema(conn, schema)
     conn.execute("INSERT INTO tenants(id,name,created_at) VALUES ('legacy-tenant','Existing',now())")
-    assert run(conn, 'status', schema)['pending'] == ['0002', '0003', '0004']
+    assert run(conn, 'status', schema)['pending'] == ['0002', '0003', '0004', '0005']
     run(conn, 'apply', schema)
     select_schema(conn, schema)
     assert conn.execute('SELECT name FROM tenants').fetchone()[0] == 'Existing'
@@ -198,10 +198,10 @@ def test_failed_upgrade_preserves_existing_rows_and_history(store, tmp_path):
     conn, schema = install(store)
     for path in MIGRATIONS.glob('*.sql'):
         (tmp_path / path.name).write_bytes(path.read_bytes())
-    (tmp_path / '0005_broken.sql').write_text('ALTER TABLE products ADD COLUMN bad integer; SELECT 1/0;')
+    (tmp_path / '0006_broken.sql').write_text('ALTER TABLE products ADD COLUMN bad integer; SELECT 1/0;')
     with pytest.raises(psycopg.errors.DivisionByZero), conn.transaction():
         run(conn, 'apply', schema, tmp_path)
-    assert run(conn, 'check', schema)['applied'] == ['0001', '0002', '0003', '0004']
+    assert run(conn, 'check', schema)['applied'] == ['0001', '0002', '0003', '0004', '0005']
     select_schema(conn, schema)
     assert conn.execute('SELECT count(*) FROM products').fetchone()[0] == 2
 
@@ -339,12 +339,12 @@ def test_bootstrap_canonical_runtime_provisions_nobypassrls_role(store):
     conn, schema = store
     role = 'canonical_boot_' + uuid.uuid4().hex[:12]
     res1 = bootstrap_canonical_runtime(conn, schema, role, 'boot_secret_123')
-    assert res1['applied'] == ['0001', '0002', '0003', '0004']
+    assert res1['applied'] == ['0001', '0002', '0003', '0004', '0005']
     assert res1['pending'] == []
 
     # Repeat bootstrap is idempotent
     res2 = bootstrap_canonical_runtime(conn, schema, role, 'boot_secret_456')
-    assert res2['applied'] == ['0001', '0002', '0003', '0004']
+    assert res2['applied'] == ['0001', '0002', '0003', '0004', '0005']
     assert res2['pending'] == []
 
     rolsuper, rolbypassrls = conn.execute(
