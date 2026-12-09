@@ -159,7 +159,7 @@ def test_no_business_scenario_remains_pass_only():
                 functions.append(function)
                 body = [s for s in function.body if not isinstance(s, ast.Expr) or not isinstance(s.value, ast.Constant) or not isinstance(s.value.value, str)]
                 assert body and not all(isinstance(s, ast.Pass) for s in body), function.name
-    assert len(functions) == 47
+    assert len(functions) == 51
 
 
 def _empty_scenario(backend):
