@@ -13,16 +13,19 @@ isolation boundary rather than application filters alone.
    tenants, and a submitted count reconciles only its own tenant's stock with a
    movement and a line in the same transaction.
 
-Backends without a canonical cycle-count repository report as xfailed gaps; once
-that repository file exists, the case fails until its driver is added here.
+Every backend is driven through its real entry point with the tenant taken from a verified
+token: PHP's CycleCountController, Express's authMiddleware + cycleCountRouter, GraphQL's
+typeDefs + resolvers, and Python's canonical_router. A backend whose submodule pointer predates
+its canonical cycle-count repository reports as xfailed until the pointer moves.
 """
 from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import uuid
 from decimal import Decimal
-from pathlib import Path
 
 import psycopg
 import pytest
@@ -30,13 +33,16 @@ from psycopg import sql
 
 from scripts.canonical_schema import run
 from tests.harness.test_canonical_shared_storage import (
+    EXPRESS_REPO,
+    GQL_REPO,
     PHP_REPO,
+    PYTHON_REPO,
     _replace_dsn_credentials,
+    _run_node_ts,
     _run_php,
     _to_pdo_dsn,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
 ALPHA, BETA = 'tenant-alpha', 'tenant-beta'
 SKU, LOCATION = 'SKU-CC-1', 'loc-main'
 
@@ -174,6 +180,25 @@ def _drive_php(store: dict) -> dict:
     out = _run_php(PHP_REPO, PHP_DRIVER, {
         'PDO_DSN': dsn, 'PDO_USER': user, 'PDO_PASS': password, 'CANONICAL_SCHEMA': store['schema'],
     })
+    return _summarize_http(out)
+
+
+def _tokens(secret: str) -> dict[str, str]:
+    import jwt as pyjwt
+
+    return {
+        tenant: pyjwt.encode(
+            {'sub': f'u-{tenant}', 'actorId': f'u-{tenant}', 'userId': f'u-{tenant}', 'tenantId': tenant,
+             'role': 'admin', 'roles': ['ADMIN'], 'jti': f's-{tenant}', 'ver': 1},
+            secret,
+            algorithm='HS256',
+        )
+        for tenant in (ALPHA, BETA)
+    }
+
+
+def _summarize_http(out: dict) -> dict:
+    """Reduces the HTTP-shaped driver output shared by Express and Python to the asserted fields."""
     return {
         'spoof_start_status': out['spoofStart']['status'],
         'start_status': out['start']['status'],
@@ -188,19 +213,199 @@ def _drive_php(store: dict) -> dict:
     }
 
 
-def _missing(repo: str, path: str):
-    def driver(_store: dict) -> dict:
-        if (ROOT / repo / path).exists():
-            pytest.fail(f'{repo}/{path} exists: add its two-tenant driver to this test')
-        pytest.xfail(f'{repo} has no canonical cycle-count repository ({path})')
-    return driver
+# Runs the real authMiddleware and cycleCountRouter on Fastify, so the tenant comes from the token.
+EXPRESS_DRIVER = r"""
+import fastify from 'fastify';
+import { authMiddleware } from './src/infrastructure/http/middleware/auth';
+import { cycleCountRouter } from './src/infrastructure/http/routes/cycleCount.routes';
+import { closeCanonicalRuntime } from './src/infrastructure/canonical/CanonicalStorageRuntime';
+
+(async () => {
+  const app = fastify();
+  app.addHook('onRequest', authMiddleware as any);
+  app.register(cycleCountRouter, { prefix: '/api/cycle-counts' });
+  const base = await app.listen({ port: 0, host: '127.0.0.1' });
+  const call = async (method: string, path: string, token: string, body?: unknown) => {
+    const res = await fetch(`${base}/api/cycle-counts${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const A = process.env.TOKEN_ALPHA!, B = process.env.TOKEN_BETA!;
+  try {
+    const out: any = {};
+    out.spoofStart = await call('POST', '/start', A, { tenantId: 'tenant-beta', name: 'Spoof' });
+    out.start = await call('POST', '/start', A, { tenantId: 'tenant-alpha', name: 'Alpha count', locationId: 'loc-main' });
+    const id = out.start.body.id;
+    out.betaList = await call('GET', '/', B);
+    out.betaSubmit = await call('POST', '/submit', B, { id, countedLines: [{ sku: 'SKU-CC-1', countedQuantity: 0 }] });
+    out.spoofSubmit = await call('POST', '/submit', A, { tenantId: 'tenant-beta', id, countedLines: [] });
+    out.submit = await call('POST', '/submit', A, { id, countedLines: [{ sku: 'SKU-CC-1', countedQuantity: 8 }] });
+    out.replay = await call('POST', '/submit', A, { id, countedLines: [{ sku: 'SKU-CC-1', countedQuantity: 1 }] });
+    out.alphaList = await call('GET', '/', A);
+    console.log(JSON.stringify(out));
+  } finally {
+    await app.close();
+    await closeCanonicalRuntime();
+  }
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+
+
+def _drive_express(store: dict) -> dict:
+    if not (EXPRESS_REPO / 'src/infrastructure/canonical/CanonicalCycleCountRepository.ts').exists():
+        pytest.xfail('js-ddd-inventory at this submodule pointer has no canonical cycle-count repository')
+    if not (EXPRESS_REPO / 'node_modules').exists():
+        pytest.skip('js-ddd-inventory node_modules not installed')
+    secret = f'cc-secret-{uuid.uuid4().hex}'
+    tokens = _tokens(secret)
+    out = _run_node_ts(EXPRESS_REPO, EXPRESS_DRIVER, {
+        'STORAGE_MODE': 'canonical', 'CANONICAL_SCHEMA': store['schema'], 'CANONICAL_DATABASE_URL': store['app_dsn'],
+        'JWT_SECRET': secret, 'TOKEN_ALPHA': tokens[ALPHA], 'TOKEN_BETA': tokens[BETA],
+    })
+    return _summarize_http(out)
+
+
+
+# Executes the real typeDefs and resolvers; the auth context is built from a verified token as in
+# src/index.ts. GraphQL errors carry extensions.http.status, which stands in for the REST status.
+GQL_DRIVER = r"""
+import jwt from 'jsonwebtoken';
+import { graphql } from 'graphql';
+import { makeExecutableSchema } from '@graphql-tools/schema';
+import { typeDefs } from './src/infrastructure/graphql/typeDefs';
+import { resolvers } from './src/infrastructure/graphql/resolvers';
+import { closeCanonicalRuntime, getCanonicalRuntime } from './src/infrastructure/canonical/CanonicalStorageRuntime';
+
+(async () => {
+  const schema = makeExecutableSchema({ typeDefs, resolvers: resolvers as any });
+  const run = async (token: string, source: string, variableValues: any, okStatus: number) => {
+    const auth = jwt.verify(token, process.env.JWT_SECRET!, { algorithms: ['HS256'] });
+    const res: any = await graphql({ schema, source, variableValues, contextValue: { auth, canonicalStorage: getCanonicalRuntime() } });
+    if (res.errors?.length) {
+      const ext: any = res.errors[0].extensions || {};
+      return { status: ext.http?.status ?? 500, body: { error: res.errors[0].message, code: ext.code } };
+    }
+    return { status: okStatus, body: Object.values(res.data)[0] };
+  };
+  const START = `mutation($t: ID!, $n: String!, $l: ID) { startCycleCount(tenantId: $t, name: $n, locationId: $l) { id tenantId name status } }`;
+  const LIST = `query($t: ID!) { getCycleCounts(tenantId: $t) { id tenantId status } }`;
+  const SUBMIT = `mutation($id: ID!, $lines: JSON!, $t: ID) { submitCycleCount(id: $id, countedLines: $lines, tenantId: $t) }`;
+  const A = process.env.TOKEN_ALPHA!, B = process.env.TOKEN_BETA!;
+  try {
+    const out: any = {};
+    out.spoofStart = await run(A, START, { t: 'tenant-beta', n: 'Spoof' }, 201);
+    out.start = await run(A, START, { t: 'tenant-alpha', n: 'Alpha count', l: 'loc-main' }, 201);
+    const id = out.start.body.id;
+    out.betaList = await run(B, LIST, { t: 'tenant-beta' }, 200);
+    out.betaSubmit = await run(B, SUBMIT, { id, lines: [{ sku: 'SKU-CC-1', countedQuantity: 0 }] }, 200);
+    out.spoofSubmit = await run(A, SUBMIT, { id, lines: [], t: 'tenant-beta' }, 200);
+    out.submit = await run(A, SUBMIT, { id, lines: [{ sku: 'SKU-CC-1', countedQuantity: 8 }] }, 200);
+    out.replay = await run(A, SUBMIT, { id, lines: [{ sku: 'SKU-CC-1', countedQuantity: 1 }] }, 200);
+    out.alphaList = await run(A, LIST, { t: 'tenant-alpha' }, 200);
+    console.log(JSON.stringify(out));
+  } finally {
+    await closeCanonicalRuntime();
+  }
+  process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+
+
+def _drive_gql(store: dict) -> dict:
+    if not (GQL_REPO / 'src/infrastructure/canonical/CanonicalCycleCountRepository.ts').exists():
+        pytest.xfail('gql-ddd-inventory at this submodule pointer has no canonical cycle-count repository')
+    if not (GQL_REPO / 'node_modules').exists():
+        pytest.skip('gql-ddd-inventory node_modules not installed')
+    secret = f'cc-secret-{uuid.uuid4().hex}'
+    tokens = _tokens(secret)
+    out = _run_node_ts(GQL_REPO, GQL_DRIVER, {
+        'STORAGE_MODE': 'canonical', 'CANONICAL_SCHEMA': store['schema'], 'CANONICAL_DATABASE_URL': store['app_dsn'],
+        'JWT_SECRET': secret, 'TOKEN_ALPHA': tokens[ALPHA], 'TOKEN_BETA': tokens[BETA],
+    })
+    return _summarize_http(out)
+
+
+
+# Mounts the real canonical_router on FastAPI behind a token-verifying middleware, in a child
+# process so the backend's `src` package never shares sys.modules with the other drivers.
+PYTHON_DRIVER = r"""
+import asyncio, json, os, sys
+sys.path.insert(0, os.getcwd())
+import httpx, jwt
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from src.infrastructure.canonical.runtime import dispose_canonical_runtime
+from src.presentation.canonical_router import router
+
+SECRET = os.environ['JWT_SECRET']
+app = FastAPI()
+
+@app.middleware('http')
+async def auth(request: Request, call_next):
+    header = request.headers.get('Authorization', '')
+    if header.startswith('Bearer '):
+        try:
+            request.state.claims = jwt.decode(header[7:], SECRET, algorithms=['HS256'])
+        except Exception:
+            return JSONResponse({'detail': 'Invalid token'}, status_code=401)
+    return await call_next(request)
+
+app.include_router(router)
+
+async def main():
+    A, B = os.environ['TOKEN_ALPHA'], os.environ['TOKEN_BETA']
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://py.test') as c:
+            async def call(method, path, token, body=None):
+                r = await c.request(method, '/api/v1/canonical/cycle-counts' + path,
+                                    headers={'Authorization': f'Bearer {token}'}, json=body)
+                return {'status': r.status_code, 'body': r.json()}
+            out = {}
+            out['spoofStart'] = await call('POST', '/start', A, {'tenantId': 'tenant-beta', 'name': 'Spoof'})
+            out['start'] = await call('POST', '/start', A, {'tenantId': 'tenant-alpha', 'name': 'Alpha count', 'locationId': 'loc-main'})
+            cid = out['start']['body']['id']
+            out['betaList'] = await call('GET', '', B)
+            out['betaSubmit'] = await call('POST', '/submit', B, {'id': cid, 'countedLines': [{'sku': 'SKU-CC-1', 'countedQuantity': 0}]})
+            out['spoofSubmit'] = await call('POST', '/submit', A, {'tenantId': 'tenant-beta', 'id': cid, 'countedLines': []})
+            out['submit'] = await call('POST', '/submit', A, {'id': cid, 'countedLines': [{'sku': 'SKU-CC-1', 'countedQuantity': 8}]})
+            out['replay'] = await call('POST', '/submit', A, {'id': cid, 'countedLines': [{'sku': 'SKU-CC-1', 'countedQuantity': 1}]})
+            out['alphaList'] = await call('GET', '', A)
+            print(json.dumps(out))
+    finally:
+        await dispose_canonical_runtime()
+
+asyncio.run(main())
+"""
+
+
+def _drive_python(store: dict) -> dict:
+    if not (PYTHON_REPO / 'src/infrastructure/canonical/cycle_count_repository.py').exists():
+        pytest.xfail('python-ddd-inventory at this submodule pointer has no canonical cycle-count repository')
+    secret = f'cc-secret-{uuid.uuid4().hex}'
+    tokens = _tokens(secret)
+    proc = subprocess.run(
+        [sys.executable, '-c', PYTHON_DRIVER],
+        cwd=str(PYTHON_REPO),
+        env={**os.environ, 'STORAGE_MODE': 'canonical', 'CANONICAL_SCHEMA': store['schema'],
+             'CANONICAL_DATABASE_URL': store['app_dsn'], 'JWT_SECRET': secret,
+             'TOKEN_ALPHA': tokens[ALPHA], 'TOKEN_BETA': tokens[BETA]},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f'Python runner failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}'
+    return _summarize_http(json.loads([ln for ln in proc.stdout.splitlines() if ln.strip()][-1]))
 
 
 DRIVERS = {
     'php': _drive_php,
-    'python': _missing('python-ddd-inventory', 'src/infrastructure/canonical/cycle_count_repository.py'),
-    'express': _missing('js-ddd-inventory', 'src/infrastructure/canonical/CanonicalCycleCountRepository.ts'),
-    'gql': _missing('gql-ddd-inventory', 'src/infrastructure/canonical/CanonicalCycleCountRepository.ts'),
+    'python': _drive_python,
+    'express': _drive_express,
+    'gql': _drive_gql,
 }
 
 
