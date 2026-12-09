@@ -113,7 +113,7 @@ def test_full_report_cannot_be_replaced_by_filtered_smoke_success(tmp_path):
         runner.parse_and_print_report(path, suite='full')
 
 def test_full_manifest_accounts_for_every_declared_scenario():
-    assert len(runner.required_scenarios('full')) == 47
+    assert len(runner.required_scenarios('full')) == 51
     assert len(runner.required_scenarios('smoke')) == 3
 
 def test_runner_rejects_subprocess_failure_and_removes_stale_report(tmp_path, monkeypatch):
@@ -231,6 +231,6 @@ def test_business_scenarios_fail_against_smoke_only_protocols(protocol_servers, 
     value = json.loads((tmp_path/'conformance-report.json').read_text())
     gaps = [t for t in value['tests'] if t['metadata']['coverage_gap']]
     assert gaps == []
-    assert len(value['tests']) == 188
+    assert len(value['tests']) == 204
     assert any(t['outcome'] in ('failed','error') for t in value['tests'])
     assert not any(t['outcome']=='skipped' for t in value['tests'])
