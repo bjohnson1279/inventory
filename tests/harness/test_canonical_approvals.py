@@ -19,7 +19,8 @@ isolation boundary rather than application filters alone.
 Every backend is driven through its real entry point with the tenant and decider taken from a
 verified token: PHP's CanonicalApprovalController, Express's authMiddleware + approval routes,
 GraphQL's typeDefs + resolvers, and Python's canonical_router. A backend whose submodule pointer
-predates its canonical approval repository reports as xfailed until the pointer moves.
+predates its canonical approval repository, or its approver-role check, reports as xfailed until
+the pointer moves.
 """
 from __future__ import annotations
 
@@ -63,6 +64,14 @@ ACTORS = {
     'beta': (BETA, 'u-beta-manager'),
 }
 
+# Actor -> role on its token. Role names differ in case from the steps' approverRoles on purpose:
+# every backend compares roles case-insensitively. The requester is an admin, which lets it manage
+# workflows but is not an approver role for either step.
+ROLES = {'requester': 'admin', 'manager': 'manager', 'finance': 'finance', 'beta': 'manager'}
+
+# PHP's controller takes the user's roles from the router (the user's stored roles), not a token.
+PHP_ROLES = {actor: [role.title()] for actor, role in ROLES.items()}
+
 
 def _open(key: str, ref: str, cents: int, **extra) -> dict:
     return {'key': key, 'actor': 'requester', 'op': 'open', 'args': {
@@ -96,6 +105,8 @@ PHASE_ONE = [
     _decide('betaDecide', 'beta', 'openApprove', 'APPROVED'),
     _decide('selfApprove', 'requester', 'openApprove', 'APPROVED'),
     _decide('badDecision', 'manager', 'openApprove', 'MAYBE'),
+    _decide('wrongRole', 'finance', 'openApprove', 'APPROVED'),
+    _decide('wrongRoleReject', 'finance', 'openApprove', 'REJECTED'),
     _decide('managerApprove', 'manager', 'openApprove', 'APPROVED', 'Within budget'),
     _decide('managerAgain', 'manager', 'openApprove', 'APPROVED'),
 ]
@@ -247,7 +258,8 @@ def _tokens(secret: str) -> dict[str, str]:
     return {
         actor: pyjwt.encode(
             {'sub': user, 'actorId': user, 'userId': user, 'tenantId': tenant,
-             'role': 'admin', 'roles': ['ADMIN'], 'jti': f's-{user}', 'ver': 1},
+             'role': ROLES[actor], 'roles': [ROLES[actor].upper()], 'jti': f's-{user}', 'ver': 1,
+             'permissions': ['approval:view', 'approval:manage', 'approval:approve']},
             secret,
             algorithm='HS256',
         )
@@ -270,6 +282,7 @@ use InventoryApp\Infrastructure\Http\Controllers\CanonicalApprovalController;
 $pdo = new PDO(getenv('PDO_DSN'), getenv('PDO_USER'), getenv('PDO_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $ctl = new CanonicalApprovalController(new CanonicalApprovalRepository($pdo, getenv('CANONICAL_SCHEMA')));
 $actors = json_decode(getenv('ACTORS'), true);
+$roles = json_decode(getenv('ROLES'), true);
 $ids = json_decode(getenv('PRIOR_IDS'), true) ?: [];
 $out = [];
 foreach (json_decode(getenv('STEPS'), true) as $step) {
@@ -281,7 +294,7 @@ foreach (json_decode(getenv('STEPS'), true) as $step) {
         'open' => $ctl->openRequest($tenant, $user, $args),
         'pending' => $ctl->listPending($tenant),
         'get' => $ctl->getRequest($tenant, $args['id']),
-        'decide' => $ctl->decide($tenant, $user, $args['id'], $args),
+        'decide' => $ctl->decide($tenant, $user, $roles[$step['actor']], $args['id'], $args),
     };
     $out[$step['key']] = ['status' => $r->getStatusCode(), 'body' => json_decode($r->getContent(), true)];
     if (is_array($out[$step['key']]['body']) && isset($out[$step['key']]['body']['id'])) { $ids[$step['key']] = $out[$step['key']]['body']['id']; }
@@ -290,9 +303,18 @@ echo json_encode($out) . "\n";
 """
 
 
+def _require_role_check(path, marker: str, repo: str) -> None:
+    """xfails a backend whose submodule pointer predates the approver-role check."""
+    if not path.exists():
+        pytest.xfail(f'{repo} at this submodule pointer has no canonical approval repository')
+    if marker not in path.read_text():
+        pytest.xfail(f'{repo} at this submodule pointer does not check approverRoles on decide')
+
+
 def _drive_php(store: dict) -> dict:
-    if not (PHP_REPO / 'src/Infrastructure/Canonical/CanonicalApprovalRepository.php').exists():
-        pytest.xfail('php-ddd-inventory at this submodule pointer has no canonical approval repository')
+    _require_role_check(
+        PHP_REPO / 'src/Infrastructure/Canonical/CanonicalApprovalRepository.php', 'deciderHoldsStepRole', 'php-ddd-inventory'
+    )
     if not (PHP_REPO / 'vendor/autoload.php').exists():
         pytest.skip('php-ddd-inventory composer dependencies not installed')
     dsn, user, password = _to_pdo_dsn(store['app_dsn'])
@@ -300,7 +322,8 @@ def _drive_php(store: dict) -> dict:
     def phase(steps: list[dict], prior: dict) -> dict:
         return _run_php(PHP_REPO, PHP_DRIVER, {
             'PDO_DSN': dsn, 'PDO_USER': user, 'PDO_PASS': password, 'CANONICAL_SCHEMA': store['schema'],
-            'ACTORS': json.dumps(ACTORS), 'STEPS': json.dumps(steps), 'PRIOR_IDS': json.dumps(prior),
+            'ACTORS': json.dumps(ACTORS), 'ROLES': json.dumps(PHP_ROLES), 'STEPS': json.dumps(steps),
+            'PRIOR_IDS': json.dumps(prior),
         })
 
     return _phases(phase)
@@ -374,8 +397,9 @@ def _node_env(store: dict, steps: list[dict], prior: dict) -> dict[str, str]:
 
 
 def _drive_express(store: dict) -> dict:
-    if not (EXPRESS_REPO / 'src/infrastructure/canonical/CanonicalApprovalRepository.ts').exists():
-        pytest.xfail('js-ddd-inventory at this submodule pointer has no canonical approval repository')
+    _require_role_check(
+        EXPRESS_REPO / 'src/infrastructure/canonical/CanonicalApprovalRepository.ts', 'deciderHoldsStepRole', 'js-ddd-inventory'
+    )
     if not (EXPRESS_REPO / 'node_modules').exists():
         pytest.skip('js-ddd-inventory node_modules not installed')
     return _phases(lambda steps, prior: _run_node_ts(EXPRESS_REPO, EXPRESS_DRIVER, _node_env(store, steps, prior)))
@@ -432,8 +456,9 @@ import { closeCanonicalRuntime, getCanonicalRuntime } from './src/infrastructure
 
 
 def _drive_gql(store: dict) -> dict:
-    if not (GQL_REPO / 'src/infrastructure/canonical/CanonicalApprovalRepository.ts').exists():
-        pytest.xfail('gql-ddd-inventory at this submodule pointer has no canonical approval repository')
+    _require_role_check(
+        GQL_REPO / 'src/infrastructure/canonical/CanonicalApprovalRepository.ts', 'deciderHoldsStepRole', 'gql-ddd-inventory'
+    )
     if not (GQL_REPO / 'node_modules').exists():
         pytest.skip('gql-ddd-inventory node_modules not installed')
     return _phases(lambda steps, prior: _run_node_ts(GQL_REPO, GQL_DRIVER, _node_env(store, steps, prior)))
@@ -502,8 +527,9 @@ asyncio.run(main())
 
 
 def _drive_python(store: dict) -> dict:
-    if not (PYTHON_REPO / 'src/infrastructure/canonical/approval_repository.py').exists():
-        pytest.xfail('python-ddd-inventory at this submodule pointer has no canonical approval repository')
+    _require_role_check(
+        PYTHON_REPO / 'src/infrastructure/canonical/approval_repository.py', 'decider_holds_step_role', 'python-ddd-inventory'
+    )
 
     def phase(steps: list[dict], prior: dict) -> dict:
         env = _node_env(store, steps, prior)
@@ -553,6 +579,8 @@ def test_backend_approvals_survive_restart_two_tenants(restricted_store, backend
     assert status['betaGet'] == 404 and status['betaDecide'] == 404, 'another tenant must not see or decide'
     assert status['selfApprove'] == 403, 'the requester must not approve their own request'
     assert status['badDecision'] == 400
+    for key in ('wrongRole', 'wrongRoleReject'):
+        assert status[key] == 403, f'{key}: a decider without the current step role must be refused: {body[key]}'
     assert status['managerApprove'] == 200
     assert (body['managerApprove']['status'], body['managerApprove']['currentStep']) == ('PENDING', 1)
     assert status['managerAgain'] == 409, 'one decision per person per request'
