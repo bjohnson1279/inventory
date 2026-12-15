@@ -36,11 +36,11 @@ def install(store):
 
 def test_clean_install_repeat_and_physical_check(store):
     conn, schema = install(store)
-    assert run(conn, 'apply', schema)['applied'] == ['0001', '0002', '0003', '0004', '0005', '0006']
+    assert run(conn, 'apply', schema)['applied'] == ['0001', '0002', '0003', '0004', '0005', '0006', '0007']
     assert run(conn, 'check', schema)['pending'] == []
     select_schema(conn, schema)
     assert conn.execute('SELECT count(*) FROM products').fetchone()[0] == 2
-    assert conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] == 6
+    assert conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0] == 7
 
 
 def test_upgrade_preserves_rows(store, tmp_path):
@@ -50,7 +50,7 @@ def test_upgrade_preserves_rows(store, tmp_path):
     run(conn, 'apply', schema, tmp_path)
     select_schema(conn, schema)
     conn.execute("INSERT INTO tenants(id,name,created_at) VALUES ('legacy-tenant','Existing',now())")
-    assert run(conn, 'status', schema)['pending'] == ['0002', '0003', '0004', '0005', '0006']
+    assert run(conn, 'status', schema)['pending'] == ['0002', '0003', '0004', '0005', '0006', '0007']
     run(conn, 'apply', schema)
     select_schema(conn, schema)
     assert conn.execute('SELECT name FROM tenants').fetchone()[0] == 'Existing'
@@ -198,10 +198,10 @@ def test_failed_upgrade_preserves_existing_rows_and_history(store, tmp_path):
     conn, schema = install(store)
     for path in MIGRATIONS.glob('*.sql'):
         (tmp_path / path.name).write_bytes(path.read_bytes())
-    (tmp_path / '0007_broken.sql').write_text('ALTER TABLE products ADD COLUMN bad integer; SELECT 1/0;')
+    (tmp_path / '0008_broken.sql').write_text('ALTER TABLE products ADD COLUMN bad integer; SELECT 1/0;')
     with pytest.raises(psycopg.errors.DivisionByZero), conn.transaction():
         run(conn, 'apply', schema, tmp_path)
-    assert run(conn, 'check', schema)['applied'] == ['0001', '0002', '0003', '0004', '0005', '0006']
+    assert run(conn, 'check', schema)['applied'] == ['0001', '0002', '0003', '0004', '0005', '0006', '0007']
     select_schema(conn, schema)
     assert conn.execute('SELECT count(*) FROM products').fetchone()[0] == 2
 
@@ -339,12 +339,12 @@ def test_bootstrap_canonical_runtime_provisions_nobypassrls_role(store):
     conn, schema = store
     role = 'canonical_boot_' + uuid.uuid4().hex[:12]
     res1 = bootstrap_canonical_runtime(conn, schema, role, 'boot_secret_123')
-    assert res1['applied'] == ['0001', '0002', '0003', '0004', '0005', '0006']
+    assert res1['applied'] == ['0001', '0002', '0003', '0004', '0005', '0006', '0007']
     assert res1['pending'] == []
 
     # Repeat bootstrap is idempotent
     res2 = bootstrap_canonical_runtime(conn, schema, role, 'boot_secret_456')
-    assert res2['applied'] == ['0001', '0002', '0003', '0004', '0005', '0006']
+    assert res2['applied'] == ['0001', '0002', '0003', '0004', '0005', '0006', '0007']
     assert res2['pending'] == []
 
     rolsuper, rolbypassrls = conn.execute(
@@ -376,3 +376,27 @@ def test_docker_compose_canonical_profile_wires_all_four_backends():
     assert raw.count('- STORAGE_MODE=canonical') == 4
     assert raw.count('CANONICAL_RUNTIME_USER') >= 5
     assert raw.count('service_completed_successfully') == 4
+
+
+def test_stock_movements_record_the_outcome_of_each_idempotency_key(store):
+    """0007: a movement carries a non-blank key, a nonzero delta and the stock row it produced."""
+    conn, _ = install(store)
+    conn.execute("INSERT INTO stock(tenant_id,variant_id,location_id,quantity,allocated,in_transit,version) VALUES ('tenant-a','variant','shop',3,0,0,1)")
+    conn.execute(
+        "INSERT INTO stock_movements(tenant_id,id,mutation_id,variant_id,location_id,quantity_delta,reason,quantity_after,version_after)"
+        " VALUES ('tenant-a','m1','scan-1','variant','shop',3,'receive',3,1)"
+    )
+    # Movements written before 0007 carry no outcome; that stays legal.
+    conn.execute("INSERT INTO stock_movements(tenant_id,id,mutation_id,variant_id,location_id,quantity_delta,reason) VALUES ('tenant-a','m0','legacy-1','variant','shop',1,'receive')")
+    for values in (
+        "('tenant-a','m2','   ','variant','shop',1,'receive',4,2)",
+        "('tenant-a','m3','scan-3','variant','shop',0,'receive',3,2)",
+        "('tenant-a','m4','scan-4','variant','shop',1,'receive',4,NULL)",
+        "('tenant-a','m5','scan-5','variant','shop',1,'receive',-1,2)",
+        "('tenant-a','m6','scan-6','variant','shop',1,'receive',4,0)",
+    ):
+        with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
+            conn.execute(
+                'INSERT INTO stock_movements(tenant_id,id,mutation_id,variant_id,location_id,quantity_delta,reason,quantity_after,version_after)'
+                f' VALUES {values}'
+            )
