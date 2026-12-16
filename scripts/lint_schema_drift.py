@@ -8,10 +8,14 @@ import yaml
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
 
-# The PHP front controller exposes the same webhook operations under a different URL.
+# The PHP front controller exposes a few canonical operations under legacy URLs.
 PHP_OPENAPI_PATH_ALIASES = {
     "/api/webhook-subscriptions": "/api/webhooks/subscriptions",
     "/api/webhook-subscriptions/{id}": "/api/webhooks/subscriptions/{id}",
+}
+PHP_RUNTIME_ROUTE_ALIASES = {
+    "/webhook-subscriptions": "/webhooks/subscriptions",
+    "/webhook-subscriptions/{param}": "/webhooks/subscriptions/{param}",
 }
 
 # Operations mounted by only one REST backend. Keep exclusions at method + path granularity.
@@ -93,7 +97,8 @@ def normalize_path(path: str) -> str:
         p = "/" + p
     if len(p) > 1 and p.endswith("/"):
         p = p[:-1]
-    return re.sub(r"\{[^}]+\}", "{param}", p)
+    p = re.sub(r"\{[^}]+\}", "{param}", p)
+    return re.sub(r":[A-Za-z0-9_]+", "{param}", p)
 
 
 def _collect_refs(node, refs: Set[str]) -> None:
@@ -259,6 +264,124 @@ def check_python_route_parity(
     return 0
 
 
+def extract_express_routes(index_ts_path: str) -> Set[Tuple[str, str]]:
+    """Statically extract (method, normalized_path) pairs from Express/Fastify index.ts and registered route plugins."""
+    routes: Set[Tuple[str, str]] = set()
+    index_file = Path(index_ts_path)
+    if not index_file.exists():
+        return routes
+
+    index_src = index_file.read_text(encoding="utf-8")
+    src_dir = index_file.parent
+
+    imports: Dict[str, str] = {}
+    for m in re.finditer(r'import\s+(?:\{\s*([^}]+)\s*\}|([A-Za-z0-9_]+))\s+from\s+["\']([^"\']+)["\']', index_src):
+        named, default, rel = m.groups()
+        if default:
+            imports[default] = rel
+        if named:
+            for part in named.split(","):
+                part = part.strip()
+                if " as " in part:
+                    _, alias = part.split(" as ", 1)
+                    imports[alias.strip()] = rel
+                elif part:
+                    imports[part] = rel
+
+    for m in re.finditer(r'\bapp\.(get|post|put|patch|delete)\s*\(\s*["\']([^"\']+)["\']', index_src):
+        routes.add((m.group(1).lower(), normalize_path(m.group(2))))
+
+    for m in re.finditer(
+        r'\bapp\.register\(\s*([A-Za-z0-9_]+)(?:\([^)]*\))?\s*(?:,\s*\{[^}]*prefix:\s*["\']([^"\']+)["\'][^}]*\})?',
+        index_src,
+    ):
+        ident, prefix = m.group(1), m.group(2) or ""
+        rel = imports.get(ident)
+        if not rel:
+            continue
+        candidate = (src_dir / (rel + ".ts")).resolve()
+        if not candidate.exists():
+            continue
+        plugin_src = candidate.read_text(encoding="utf-8")
+        for rm in re.finditer(
+            r'\b(?:fastify|app|router)\.(get|post|put|patch|delete)\s*\(\s*["\']([^"\']+)["\']',
+            plugin_src,
+        ):
+            method, subpath = rm.group(1).lower(), rm.group(2)
+            full = f"{prefix.rstrip('/')}/{subpath.lstrip('/')}" if prefix else subpath
+            routes.add((method, normalize_path(full)))
+
+    return routes
+
+
+def extract_php_routes(index_php_path: str) -> Set[Tuple[str, str]]:
+    """Statically extract (method, normalized_path) pairs from the PHP front controller."""
+    routes: Set[Tuple[str, str]] = set()
+    index_file = Path(index_php_path)
+    if not index_file.exists():
+        return routes
+
+    for line in index_file.read_text(encoding="utf-8").splitlines():
+        methods = re.findall(r"\$method\s*===\s*['\"](GET|POST|PUT|PATCH|DELETE)['\"]", line)
+        if not methods:
+            im = re.search(r"in_array\(\$method,\s*\[([^\]]+)\]", line)
+            if im:
+                methods = re.findall(r"['\"](GET|POST|PUT|PATCH|DELETE)['\"]", im.group(1))
+        if not methods:
+            continue
+        uris = re.findall(r"\$uri\s*===\s*['\"](/api[^'\"]*)['\"]", line)
+        for pm in re.finditer(r"preg_match\(\s*['\"][#/]\^(/api[^#$]+)\$?[#/](?:[a-z]*)['\"]", line):
+            pattern = pm.group(1)
+            opt = re.search(r"\(\?:([^)]+)\)\?", pattern)
+            variants = (
+                [pattern[:opt.start()] + opt.group(1) + pattern[opt.end():], pattern[:opt.start()] + pattern[opt.end():]]
+                if opt
+                else [pattern]
+            )
+            for variant in variants:
+                uris.append(re.sub(r"\([^)]+\)", "{param}", variant))
+        for meth in methods:
+            for uri in uris:
+                normalized = normalize_path(uri)
+                routes.add((meth.lower(), PHP_RUNTIME_ROUTE_ALIASES.get(normalized, normalized)))
+
+    return routes
+
+
+def check_express_route_parity(
+    index_ts_path: str,
+    required_routes: Iterable[Tuple[str, str]] = REQUIRED_PYTHON_CANONICAL_ROUTES,
+) -> int:
+    print("Checking Express/Fastify mounted route parity...")
+    discovered = extract_express_routes(index_ts_path)
+    if not discovered:
+        print(f"[ERROR] No Express/Fastify routes discovered from {index_ts_path}.")
+        return 1
+    missing = sorted(set(required_routes) - discovered)
+    if missing:
+        print(f"[ERROR] Missing canonical REST routes in Express/Fastify: {missing}")
+        return 1
+    print(f"[OK] Express/Fastify exposes {len(discovered)} routes; all {len(set(required_routes))} canonical routes verified.")
+    return 0
+
+
+def check_php_route_parity(
+    index_php_path: str,
+    required_routes: Iterable[Tuple[str, str]] = REQUIRED_PYTHON_CANONICAL_ROUTES,
+) -> int:
+    print("Checking PHP front-controller mounted route parity...")
+    discovered = extract_php_routes(index_php_path)
+    if not discovered:
+        print(f"[ERROR] No PHP routes discovered from {index_php_path}.")
+        return 1
+    missing = sorted(set(required_routes) - discovered)
+    if missing:
+        print(f"[ERROR] Missing canonical REST routes in PHP front controller: {missing}")
+        return 1
+    print(f"[OK] PHP front controller exposes {len(discovered)} routes; all {len(set(required_routes))} canonical routes verified.")
+    return 0
+
+
 def check_graphql_coverage(
     schema_str: str,
     openapi_spec: dict,
@@ -322,6 +445,20 @@ def main() -> None:
         errors += check_python_route_parity(python_presentation_dir)
     else:
         print(f"[ERROR] Python presentation directory not found: {python_presentation_dir}")
+        errors += 1
+
+    express_index = "js-ddd-inventory/src/index.ts"
+    if os.path.isfile(express_index):
+        errors += check_express_route_parity(express_index)
+    else:
+        print(f"[ERROR] Express entrypoint not found: {express_index}")
+        errors += 1
+
+    php_index = "php-ddd-inventory/public/index.php"
+    if os.path.isfile(php_index):
+        errors += check_php_route_parity(php_index)
+    else:
+        print(f"[ERROR] PHP front controller not found: {php_index}")
         errors += 1
 
     try:

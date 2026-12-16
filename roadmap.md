@@ -1,6 +1,6 @@
 # Roadmap
 
-Status labels follow the [cross-backend roadmap audit](docs/cross-backend-roadmap-audit-2026-12-01.md) of December 1, 2026. Item numbers match the audit's matrix, which lists the evidence and open scope for each item.
+Status labels follow the [cross-backend roadmap audit](docs/cross-backend-roadmap-audit-2026-12-15.md) of December 15, 2026 (updating the [December 1 baseline](docs/cross-backend-roadmap-audit-2026-12-01.md)). Item numbers match the audit's matrix, which lists the evidence and open scope for each item.
 
 - **Verified**: a shared conformance scenario exercises the item's core behavior on all four backends.
 - **Implemented**: API or domain code exists on the applicable targets, without a shared scenario.
@@ -50,16 +50,16 @@ fully relying on the centralized client remains to be finalized. — **Implement
 • **Interactive 2D Warehouse Bin Map & Heat Visualizer**: Design spatial warehouse visualization in UI highlighting capacity metrics and drawing optimized pick routing paths. — **Partial** (5.2): shared scenarios cover pick routes only; heat visualizer has no browser contract.
 • **Machine Learning-Based Demand Forecasting**: Upgrade reorder point calculations with seasonal forecasting algorithms and automated draft Purchase Order creation. — **Verified** (5.3)
 • **Cryptographically Signed Compliance Ledger**: Add an immutable event-sourced audit trail securing inventory transactions with cryptographic hash chaining. — **Verified** (5.4)
-• **Offline Barcode Buffer & Sync (PWA)**: Implement PWA and IndexedDB support to buffer scan items locally in industrial network dead zones and sync on connection recovery. — **Partial** (5.5): backend replay verified only in Python.
+• **Offline Barcode Buffer & Sync (PWA)**: Implement PWA and IndexedDB support to buffer scan items locally in industrial network dead zones and sync on connection recovery. — **Partial** (5.5): idempotent stock/scan replay verified across all 4 backends (`0007`) and React client; live browser reconnect E2E open.
 
 #### 6. High-Scale Cloud & Autonomous Systems
 
-• **Dynamic Multi-Database Tenant Provisioning (SaaS)**: Move beyond shared-database Row Level Security (RLS) to support runtime database/schema partitioning per tenant. — **Partial** (6.1): Python unverified; live isolation across tenant databases unverified.
+• **Dynamic Multi-Database Tenant Provisioning (SaaS)**: Move beyond shared-database Row Level Security (RLS) to support runtime database/schema partitioning per tenant. — **Partial** (6.1): implemented across all 4 backends (including Python PR #276); live cross-database isolation drill unverified.
 • **Federated GraphQL Gateway**: Subgraph-based architecture (Apollo Federation) dividing Domain contexts (Inventory, Catalog, Accounting) into standalone microservices. — **Implemented** (6.2)
 • **AI-Driven Slotting Optimization**: Automatically analyze grid coordinate maps and seasonal sales aggregates to recommend relocations of high-velocity items closer to dispatch areas. — **Verified** (6.3)
 • **RFID Bulk Scanning & IoT Integrations**: Integrate event brokers with IoT endpoints to ingest thousands of serial number check-ins simultaneously without UI latency. — **Verified** (6.4)
-• **Multi-Region Active-Active Replication & Conflict Resolution**: Strategies and schemas for geo-distributed database clusters utilizing conflict-free replicated data types (CRDTs). — **Implemented** (6.5)
-• **Autonomous Inventory Management**: Implement an autonomous agentic inventory rebalancing and purchase order engine driven by predictive stockout risk, lead-time variance, and automated supplier workflows. — **Implemented** (6.6)
+• **Multi-Region Active-Active Replication & Conflict Resolution**: Strategies and schemas for geo-distributed database clusters utilizing conflict-free replicated data types (CRDTs). — **Verified** (6.5)
+• **Autonomous Inventory Management**: Implement an autonomous agentic inventory rebalancing and purchase order engine driven by predictive stockout risk, lead-time variance, and automated supplier workflows. — **Verified** (6.6)
 
 #### 7. Enterprise Supply Chain & Operational Resilience
 
@@ -70,7 +70,7 @@ fully relying on the centralized client remains to be finalized. — **Implement
 #### 8. Cross-Backend Conformance & Developer Experience
 
 • **Polyglot Cross-Backend Conformance Test Suite**: Unified black-box integration test runner verifying 100% functional and behavioral parity across GraphQL, Express REST, PHP REST, and Python REST backends. — **Verified** (8.1)
-• **Automated OpenAPI & GraphQL Schema Specification Synchronizer**: Automated generator and schema linting tool keeping OpenAPI 3.0 specs and GraphQL IDL definitions in sync with zero drift. — **Partial** (8.2): committed Express and PHP OpenAPI specs drift.
+• **Automated OpenAPI & GraphQL Schema Specification Synchronizer**: Automated generator and schema linting tool keeping OpenAPI 3.0 specs and GraphQL IDL definitions in sync with zero drift. — **Verified** (8.2)
 
 #### 9. AI & Intelligent Automation
 
@@ -95,11 +95,11 @@ fully relying on the centralized client remains to be finalized. — **Implement
 #### 12. Governance & Access Control
 
 • **Granular Role-Based Access Control (RBAC) & Permission Engine**: Permission matrix (resource × action × scope), predefined role templates (warehouse_operator, inventory_manager, finance_auditor, admin, read_only), JWT claims enrichment with permissions array, middleware/guard decorators across all 4 backends, and a UI role management panel with permission toggles. — **Verified** (12.1)
-• **Configurable Approval Workflows Engine**: Generic workflow engine defining trigger event → approval chain → escalation timeout → execution. Pre-built templates for PO approval (by $ threshold), stock adjustment sign-off, write-off dual authorization, and RMA disposition review. UI pending approvals inbox, approval history timeline, and webhook/outbox integration for external approval tools. — **Partial** (12.2): Python uses a process-local engine.
+• **Configurable Approval Workflows Engine**: Generic workflow engine defining trigger event → approval chain → escalation timeout → execution. Pre-built templates for PO approval (by $ threshold), stock adjustment sign-off, write-off dual authorization, and RMA disposition review. UI pending approvals inbox, approval history timeline, and webhook/outbox integration for external approval tools. — **Verified** (12.2)
 
 #### 13. Reporting & Analytics
 
-• **Reporting, Saved Views & Export Engine**: Saved report definitions (filters, date range, grouping) stored per-tenant. Scheduled report generation (daily/weekly/monthly) via cron + outbox. Export formats: CSV, PDF (branded templates), Excel (XLSX). Report sharing with expiry and viewer permissions. Dashboard builder for custom KPI widget layouts. — **Implemented** (13.1)
+• **Reporting, Saved Views & Export Engine**: Saved report definitions (filters, date range, grouping) stored per-tenant. Scheduled report generation (daily/weekly/monthly) via cron + outbox. Export formats: CSV, PDF (branded templates), Excel (XLSX). Report sharing with expiry and viewer permissions. Dashboard builder for custom KPI widget layouts. — **Verified** (13.1)
 
 #### 14. Ecosystem & Channel Integrations
 
@@ -107,7 +107,7 @@ fully relying on the centralized client remains to be finalized. — **Implement
 
 #### 15. Operational Depth
 
-• **Advanced Cycle Count Program Management**: ABC classification-based frequency scheduling, zone/aisle/bin-based count assignments, blind count mode, variance thresholds triggering automatic recounts, count accuracy KPIs per operator/zone/SKU class, and mobile-first count entry extending the existing PWA/offline capability. — **Partial** (15.1): PHP start route uses a temporary JSON file and request-supplied tenant.
+• **Advanced Cycle Count Program Management**: ABC classification-based frequency scheduling, zone/aisle/bin-based count assignments, blind count mode, variance thresholds triggering automatic recounts, count accuracy KPIs per operator/zone/SKU class, and mobile-first count entry extending the existing PWA/offline capability. — **Verified** (15.1)
 • **Supplier Collaboration Portal & ASN/OTIF Expansion**: Supplier-facing portal with separate auth and tenant scoping, electronic ASN submission with PO matching, PO acknowledgment and ship-date commitment workflows, supplier performance dashboard (OTIF %, lead time variance, defect rate), and recall collaboration tracking. — **Implemented** (15.2)
 • **Notification Center & Alert Management**: Unified notification aggregator across all alert sources (low-stock, anomalies, rebalance, webhook failures), in-app notification bell with categorized inbox, per-user notification preferences (email, in-app, webhook, SMS), snooze/acknowledge/escalate workflows, and notification history with search and filtering. — **Implemented** (15.3)
 • **Inventory Aging & Dead Stock Analysis**: Aging buckets (0–30d, 31–60d, 61–90d, 91–180d, 180d+), dead stock identification (zero-velocity for configurable period), overstock detection vs. projected demand, markdown/liquidation recommendation engine, and integration with ESG module for dead stock waste as Scope 3 emissions. — **Implemented** (15.4)
