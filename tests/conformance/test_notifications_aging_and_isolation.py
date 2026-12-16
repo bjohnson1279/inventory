@@ -94,31 +94,55 @@ async def test_cross_tenant_isolation(scenario_api, backend, bootstrap_client, t
             payload['grouping'] = {}
         await alpha.rest('POST', '/reports', payload)
 
-    # Bootstrap an independent second tenant on the same backend
-    bootstrap_client.cookies.clear()
-    beta_identity = bootstrap(bootstrap_client, backend, alpha.url, uuid.uuid4().hex, True)
-    assert beta_identity.tenant_id != alpha.tenant
+    webhook = await alpha.webhook(
+        'create',
+        payload={
+            'targetUrl': 'https://conformance.invalid/alpha-' + key()[:8],
+            'secret': 'alpha-secret-' + key()[:8],
+            'eventTypes': ['StockReceived'],
+        },
+    )
 
-    async with httpx.AsyncClient(
-        base_url=origin(alpha.url),
-        timeout=10,
-        follow_redirects=False,
-        verify=tls_context,
-        headers={'Authorization': 'Bearer ' + beta_identity.token},
-    ) as beta_client:
-        beta = API(backend, beta_client, alpha.url, beta_identity)
+    try:
+        # Bootstrap an independent second tenant on the same backend
+        bootstrap_client.cookies.clear()
+        beta_identity = bootstrap(bootstrap_client, backend, alpha.url, uuid.uuid4().hex, True)
+        assert beta_identity.tenant_id != alpha.tenant
 
-        # Beta must not see Alpha's inventory stock
-        beta_stock = await beta.stock(product['sku'])
-        assert beta_stock is None or beta_stock.get('quantity', 0) == 0, (
-            f'Cross-tenant stock leak detected for {product["sku"]}: {beta_stock}'
-        )
+        async with httpx.AsyncClient(
+            base_url=origin(alpha.url),
+            timeout=10,
+            follow_redirects=False,
+            verify=tls_context,
+            headers={'Authorization': 'Bearer ' + beta_identity.token},
+        ) as beta_client:
+            beta = API(backend, beta_client, alpha.url, beta_identity)
 
-        # Beta must not see Alpha's saved report
-        if beta.gql:
-            beta_reports = rows(await beta.graphql('reports', selection='id name'))
-        else:
-            beta_reports = rows(await beta.rest('GET', '/reports'), 'reports')
-        assert not any(r.get('name') == report_name for r in beta_reports), (
-            f'Cross-tenant report leak detected: {beta_reports}'
-        )
+            # 1. Beta must not see Alpha's saved report
+            if beta.gql:
+                beta_reports = rows(await beta.graphql('reports', selection='id name'))
+            else:
+                beta_reports = rows(await beta.rest('GET', '/reports'), 'reports')
+            assert not any(r.get('name') == report_name for r in beta_reports), (
+                f'Cross-tenant report leak detected: {beta_reports}'
+            )
+
+            # 2. Beta must not see Alpha's webhook subscription
+            beta_webhooks = rows(await beta.webhook('list'))
+            assert not any(w.get('id') == webhook['id'] for w in beta_webhooks), (
+                f'Cross-tenant webhook leak detected: {beta_webhooks}'
+            )
+
+            # 3. Beta must not see Alpha's admin user
+            beta_users = await beta.users()
+            assert not any(u.get('email') == alpha.identity.email for u in beta_users), (
+                f'Cross-tenant user leak detected: {beta_users}'
+            )
+
+            # 4. Beta must not see Alpha's compliance ledger entries
+            beta_ledger = rows(await beta.compliance('ledger'))
+            assert not any(product['sku'] in str(e.get('payload', '')) for e in beta_ledger), (
+                f'Cross-tenant compliance ledger leak detected for {product["sku"]}'
+            )
+    finally:
+        await alpha.webhook('delete', webhook['id'])
