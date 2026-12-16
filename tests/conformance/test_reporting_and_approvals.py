@@ -152,6 +152,6 @@ async def test_approval_workflow_definition_and_registration(scenario_api):
             '/approvals/workflows',
             {'name': name, 'triggerEvent': trigger, 'config': config},
         )
-        listed = rows(await api.rest('GET', '/approvals/workflows'))
+        listed = rows(await api.rest('GET', '/approvals/workflows'), 'data' if api.php else None)
         matching = [w for w in listed if w.get('triggerEvent') == trigger or w.get('trigger_event') == trigger]
         assert len(matching) == 1
