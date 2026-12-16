@@ -133,9 +133,10 @@ async def test_cross_tenant_isolation(scenario_api, backend, bootstrap_client, t
                 f'Cross-tenant webhook leak detected: {beta_webhooks}'
             )
 
-            # 3. Beta must not see Alpha's admin user
+            # 3. Beta must not see Alpha's admin user ID (both tenants share the default bootstrap email)
+            alpha_actor_id = await alpha.actor_id()
             beta_users = await beta.users()
-            assert not any(u.get('email') == alpha.identity.email for u in beta_users), (
+            assert not any(u.get('id') == alpha_actor_id for u in beta_users), (
                 f'Cross-tenant user leak detected: {beta_users}'
             )
 
