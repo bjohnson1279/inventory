@@ -48,7 +48,7 @@ class API:
         if reject:
             assert response.status_code in (400, 409, 422), f'{self.backend.value}: {path} must reject invalid/conflicting input, HTTP {response.status_code}'
             return response.status_code
-        if response.status_code not in (200, 201, 204):
+        if response.status_code not in (200, 201, 202, 204):
             raise HarnessError(f'{self.backend.value}: {method} /api{path} returned HTTP {response.status_code}; required capability failed')
         if response.status_code == 204:
             return None

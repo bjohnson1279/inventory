@@ -113,11 +113,13 @@ jobs:
 
           totals = report["totals"]
           lines, branches = totals["lines"], totals["branches"]
+          line_pct = (100.0 * lines["covered"] / lines["total"]) if lines["total"] else 0.0
+          branch_pct = (100.0 * branches["covered"] / branches["total"]) if branches["total"] else 0.0
           summary = [
               "### PHP unit coverage pilot",
               "",
-              f"- Executable lines covered: {lines['covered']}/{lines['total']}",
-              f"- Observed Xdebug branch blocks covered: {branches['covered']}/{branches['total']}",
+              f"- Executable lines covered: {lines['covered']}/{lines['total']} ({line_pct:.2f}%)",
+              f"- Observed Xdebug branch blocks covered: {branches['covered']}/{branches['total']} ({branch_pct:.2f}%)",
               f"- Files with branch data: {totals['files_with_branch_data']}/{len(expected)} runtime PHP files",
               "",
               "Runtime entrypoints outside the unit suite's source filter",
@@ -126,6 +128,11 @@ jobs:
           ]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
               file.write("\n".join(summary) + "\n")
+
+          MIN_PHP_LINE_PCT = 50.0
+          MIN_PHP_BRANCH_PCT = 60.0
+          assert line_pct >= MIN_PHP_LINE_PCT, f"PHP Xdebug line coverage {line_pct:.2f}% < {MIN_PHP_LINE_PCT:.2f}%"
+          assert branch_pct >= MIN_PHP_BRANCH_PCT, f"PHP Xdebug branch coverage {branch_pct:.2f}% < {MIN_PHP_BRANCH_PCT:.2f}%"
           PY
 
       - name: Upload baseline reports

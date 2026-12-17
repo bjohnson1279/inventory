@@ -112,6 +112,43 @@ def test_extract_python_fastapi_routes_and_live_parity(tmp_path):
     assert lsd.check_python_route_parity(str(tmp_path), required_routes={("post", "/nonexistent")}) == 1
 
 
+def test_extract_express_and_php_mounted_routes_and_live_parity(tmp_path):
+    # Synthetic Express/Fastify plugin + index.ts
+    routes_dir = tmp_path / "routes"
+    routes_dir.mkdir()
+    (routes_dir / "items.ts").write_text(
+        "export default async function(fastify: any) { fastify.get('/:id', async () => {}); }\n",
+        encoding="utf-8",
+    )
+    index_ts = tmp_path / "index.ts"
+    index_ts.write_text(
+        "import itemsRoutes from './routes/items';\n"
+        "app.register(itemsRoutes, { prefix: '/api/items' });\n",
+        encoding="utf-8",
+    )
+    assert ("get", "/items/{param}") in lsd.extract_express_routes(str(index_ts))
+    assert lsd.check_express_route_parity(str(index_ts), required_routes={("get", "/items/{param}")}) == 0
+    assert lsd.check_express_route_parity(str(index_ts), required_routes={("post", "/missing")}) == 1
+
+    # Synthetic PHP front controller
+    index_php = tmp_path / "index.php"
+    index_php.write_text(
+        "<?php\n"
+        "if ($method === 'GET' && $uri === '/api/webhook-subscriptions') {}\n"
+        "if ($method === 'POST' && preg_match('#^/api/items/([^/]+)/lock$#', $uri, $m)) {}\n",
+        encoding="utf-8",
+    )
+    php_discovered = lsd.extract_php_routes(str(index_php))
+    assert ("get", "/webhooks/subscriptions") in php_discovered
+    assert ("post", "/items/{param}/lock") in php_discovered
+    assert lsd.check_php_route_parity(str(index_php), required_routes={("post", "/items/{param}/lock")}) == 0
+    assert lsd.check_php_route_parity(str(index_php), required_routes={("delete", "/missing")}) == 1
+
+    # Live checks against js-ddd-inventory and php-ddd-inventory
+    assert lsd.check_express_route_parity(str(ROOT / "js-ddd-inventory/src/index.ts")) == 0
+    assert lsd.check_php_route_parity(str(ROOT / "php-ddd-inventory/public/index.php")) == 0
+
+
 def test_check_graphql_coverage_and_client_coverage():
     openapi = {"components": {"schemas": {"Product": {}, "JournalEntry": {}}}, "paths": {"/api/products": {}}}
     valid_gql = """

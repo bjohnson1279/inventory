@@ -1,7 +1,7 @@
 # Canonical database contract
 
 The parent repository owns the canonical PostgreSQL DDL in `migrations/`.
-The latest contract is **0005**. The SQL files are the physical source of truth;
+The latest contract is **0007**. The SQL files are the physical source of truth;
 backend ORM models must eventually map to these tables and columns explicitly.
 
 It creates the dedicated **`inventory`** schema alongside the existing `public`
@@ -24,6 +24,8 @@ or merging would risk associating stock and money with the wrong tenant.
 | Money | Integer minor units (`*_cents`), bounded to JavaScript's exact integer range. One three-letter uppercase currency per journal; zero-decimal/multi-decimal currency conversion remains a future contract extension. |
 | Accounting | Accounting method is CASH/ACCRUAL, independent of inventory costing strategy. Assemble DRAFT journals and lines, then POST. Posted journals must have 2–100 lines, equal nonzero debit/credit totals within the exact integer range. Headers and lines are immutable after posting; corrections use a reversal. Source and reversal IDs are tenant-unique. |
 | Events | JSONB objects, never JSON encoded inside strings. Tenant/stream sequence is unique. PENDING, RETRY, INFLIGHT, PUBLISHED, DEAD_LETTER states retain lease, retry-cycle, optimistic version and publication metadata. INFLIGHT requires a token/expiry; PUBLISHED requires a timestamp. |
+| Approvals | Version 0006. `approval_workflows` hold a JSONB `config` with `thresholds` and ordered `steps` (`approverRoles`, `requiredCount`, `timeoutHours`); at most one active workflow per tenant and trigger. An `approval_requests` row snapshots the steps when it opens, so later workflow edits never change an in-flight request; at most one PENDING/ESCALATED request per referenced document. `approval_decisions` are one per decider per request (separation of duties). The requester never decides their own request, and the tenant and decider always come from the verified token. |
+| Stock mutation idempotency | Version 0007. Every `stock_movements` row is one idempotency key (`mutation_id`, unique per tenant, non-blank) and records the outcome it produced (`quantity_after`, `version_after`). A retry with the same key and the same variant, location and signed delta returns that recorded outcome without moving stock again (`replayed: true`, header `Idempotent-Replayed: true`); the same key with a different request is a 422. Backends take the key from the `Idempotency-Key` header or `mutationId` in the body (400 if missing or they differ) and serialize same-key requests with a transaction advisory lock. Rows written before 0007 keep NULL outcome columns. |
 | Time | `timestamptz` for instants; `date` for accounting dates. Display timezone is a client concern. |
 
 These storage rules complement domain logic. Stock movement reconciliation,
@@ -72,7 +74,7 @@ in an environment must target the same agreed namespace.
 
 ## Migration authoring and recovery
 
-1. Never edit an applied migration. Add the next contiguous `0005_name.sql` file.
+1. Never edit an applied migration. Add the next contiguous `0007_name.sql` file.
    Keep identifiers unqualified so the runner can install/check isolated schemas.
    Do not reference or mutate `public`/legacy tables in foundation DDL.
 2. Keep changes transactional: no `CONCURRENTLY`, explicit transaction control,
@@ -180,7 +182,7 @@ docker compose -f docker-compose.yml -f docker-compose.canonical.yml up --build
 ```
 
 The one-shot `canonical-migrator` service runs `scripts/bootstrap_canonical_runtime.py` as
-the PostgreSQL administrator to apply `0001`–`0005`, provision the unprivileged
+the PostgreSQL administrator to apply `0001`–`0007`, provision the unprivileged
 `CANONICAL_RUNTIME_USER` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`), grant
 `USAGE` and table DML privileges on `CANONICAL_SCHEMA`, and verify zero physical drift
 before any backend starts.
