@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import type { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { z } from 'zod';
 import { createGitHubActionsAdapter } from '../adapters/github.js';
 import { createRepoFsAdapter, RepoFsAccessError } from '../adapters/repoFs.js';
 import { PlanStore } from '../governance/planStore.js';
@@ -156,9 +155,8 @@ export class ToolRegistry {
 
   listTools(): ToolDescriptor[] {
     return Array.from(this.tools.values()).map((def) => {
-      const jsonSchema = zodToJsonSchema(def.schema, {
-        $refStrategy: 'none',
-      }) as Record<string, unknown>;
+      // Zod 4 emits JSON Schema natively; describe the input shape (defaults make fields optional).
+      const jsonSchema = z.toJSONSchema(def.schema, { io: 'input' }) as Record<string, unknown>;
       // Strip top-level $schema key for clean MCP tool inputSchema compatibility.
       const { $schema: _ignored, ...cleanSchema } = jsonSchema;
       return {
