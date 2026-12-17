@@ -95,7 +95,7 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 
 export const mcpExecuteRequestSchema = z.object({
   toolName: z.enum(TOOL_NAMES),
-  arguments: z.record(z.unknown()).default({}),
+  arguments: z.record(z.string(), z.unknown()).default({}),
   traceId: z.string().min(1).max(128).optional(),
 });
 
