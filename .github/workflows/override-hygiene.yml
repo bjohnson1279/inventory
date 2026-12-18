@@ -1,0 +1,62 @@
+name: Weekly Override Hygiene Audit
+
+on:
+  schedule:
+    # Weekly on Tuesdays at 16:00 UTC (09:00 America/Denver)
+    - cron: '0 16 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: override-hygiene-audit
+  cancel-in-progress: true
+
+jobs:
+  audit-overrides:
+    name: Audit npm & pnpm Overrides
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Monorepo with Submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Override Hygiene Audit
+        id: audit
+        run: |
+          python3 scripts/audit_npm_overrides.py \
+            --markdown-out override-audit.md \
+            --json-out override-audit.json
+          cat override-audit.md >> "$GITHUB_STEP_SUMMARY"
+          FINDINGS="$(python3 -c 'import json; d=json.load(open("override-audit.json")); print(sum(len(r["findings"]) for r in d))')"
+          echo "findings=${FINDINGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync Tracking Issue When Stale Overrides Are Found
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          FINDINGS: ${{ steps.audit.outputs.findings }}
+        run: |
+          set -euo pipefail
+          ISSUE_TITLE="chore(deps): stale npm/pnpm overrides detected"
+          EXISTING_NUM="$(gh issue list --repo "$GH_REPO" --state open --search "in:title \"${ISSUE_TITLE}\"" --json number,title --jq ".[] | select(.title == \"${ISSUE_TITLE}\") | .number" | head -n 1)"
+
+          if [ "$FINDINGS" -gt 0 ]; then
+            if [ -n "$EXISTING_NUM" ]; then
+              gh issue edit "$EXISTING_NUM" --repo "$GH_REPO" --body-file override-audit.md
+            else
+              gh label create "dependencies" --repo "$GH_REPO" --color "0366d6" --description "Pull requests and issues related to dependencies" --force >/dev/null
+              gh issue create --repo "$GH_REPO" --title "$ISSUE_TITLE" --label "dependencies" --body-file override-audit.md
+            fi
+          elif [ -n "$EXISTING_NUM" ]; then
+            gh issue close "$EXISTING_NUM" --repo "$GH_REPO" --comment "All npm/pnpm overrides are now clean (0 stale/drift findings)."
+          fi
