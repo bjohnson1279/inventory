@@ -1,0 +1,182 @@
+name: Dependabot Tiered Auto-Merge (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      high-risk-packages:
+        description: "Comma-separated package names or glob patterns excluded from Tier 1 minor auto-merge"
+        required: false
+        type: string
+        default: ""
+      merge-method:
+        description: "Merge method for Tier 1 PRs (squash, merge, rebase)"
+        required: false
+        type: string
+        default: "squash"
+
+jobs:
+  triage-and-automerge:
+    name: Dependabot Tiered Auto-Merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request_target' && github.actor == 'dependabot[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Classify PR tier and apply labels / auto-merge policy
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ALLOW_AUTO_MERGE: ${{ github.event.repository.allow_auto_merge }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEPENDENCY_TYPE: ${{ steps.metadata.outputs.dependency-type }}
+          DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
+          HIGH_RISK_PACKAGES: ${{ inputs.high-risk-packages }}
+          MERGE_METHOD: ${{ inputs.merge-method }}
+        run: |
+          set -euo pipefail
+
+          case "$MERGE_METHOD" in
+            squash|merge|rebase) ;;
+            *)
+              echo "::error::Invalid merge-method '$MERGE_METHOD' (expected squash, merge, or rebase)."
+              exit 1
+              ;;
+          esac
+
+          trim() {
+            local s="$1"
+            s="${s#"${s%%[![:space:]]*}"}"
+            s="${s%"${s##*[![:space:]]}"}"
+            printf '%s' "$s"
+          }
+
+          ensure_label() {
+            local name="$1"
+            local color="$2"
+            local desc="$3"
+            gh label create "$name" --repo "$GH_REPO" --color "$color" --description "$desc" --force >/dev/null
+          }
+
+          # Check if any updated dependency matches a high-risk package pattern
+          HIGH_RISK_MATCH="false"
+          MATCHED_PACKAGES=""
+          if [ -n "$HIGH_RISK_PACKAGES" ] && [ -n "$DEPENDENCY_NAMES" ]; then
+            IFS=',' read -r -a DEPS <<< "$DEPENDENCY_NAMES"
+            IFS=',' read -r -a PATTERNS <<< "$HIGH_RISK_PACKAGES"
+            for raw_dep in "${DEPS[@]}"; do
+              dep="$(trim "$raw_dep")"
+              [ -z "$dep" ] && continue
+              for raw_pat in "${PATTERNS[@]}"; do
+                pat="$(trim "$raw_pat")"
+                [ -z "$pat" ] && continue
+                # Intentional unquoted RHS for glob matching (e.g., @prisma/*)
+                if [[ "$dep" == $pat ]]; then
+                  HIGH_RISK_MATCH="true"
+                  MATCHED_PACKAGES="${MATCHED_PACKAGES:+${MATCHED_PACKAGES}, }${dep}"
+                  break
+                fi
+              done
+            done
+          fi
+
+          # Tier classification:
+          #   Tier 1 (auto-merge once required CI checks pass):
+          #     - Any semver-patch update (includes security patches)
+          #     - semver-minor updates for direct:development, indirect, or github_actions
+          #       (unless matched by high-risk-packages)
+          #   Tier 2 (human review):
+          #     - semver-minor on direct:production, docker, or high-risk-packages
+          #     - Non-semver / digest / unknown update types
+          #   Tier 3 (breaking candidate, human review):
+          #     - Any semver-major update
+          TIER="tier-2"
+          REASON="Requires manual review"
+
+          if [ "$UPDATE_TYPE" = "version-update:semver-major" ]; then
+            TIER="tier-3"
+            REASON="Major version bump (breaking-candidate)"
+          elif [ "$UPDATE_TYPE" = "version-update:semver-patch" ]; then
+            TIER="tier-1"
+            REASON="Semver patch update (safe for CI-gated auto-merge)"
+          elif [ "$UPDATE_TYPE" = "version-update:semver-minor" ]; then
+            if [ "$HIGH_RISK_MATCH" = "true" ]; then
+              TIER="tier-2"
+              REASON="Minor bump touches high-risk package(s): ${MATCHED_PACKAGES}"
+            elif [ "$DEPENDENCY_TYPE" = "direct:development" ] || [ "$DEPENDENCY_TYPE" = "indirect" ] || [ "$ECOSYSTEM" = "github_actions" ]; then
+              TIER="tier-1"
+              REASON="Semver minor update in ${DEPENDENCY_TYPE:-$ECOSYSTEM} scope"
+            else
+              TIER="tier-2"
+              REASON="Semver minor update in ${DEPENDENCY_TYPE:-$ECOSYSTEM} scope"
+            fi
+          else
+            TIER="tier-2"
+            REASON="Non-semver or unclassified update type (${UPDATE_TYPE:-empty})"
+          fi
+
+          ACTION_TAKEN="none"
+
+          if [ "$TIER" = "tier-1" ]; then
+            ensure_label "auto-merge-tier-1" "0E8A16" "Eligible for CI-gated Dependabot auto-merge"
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "auto-merge-tier-1"
+            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "needs-review" 2>/dev/null; then :; fi
+            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "breaking-candidate" 2>/dev/null; then :; fi
+
+            if [ "$ALLOW_AUTO_MERGE" = "true" ]; then
+              if gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --auto "--${MERGE_METHOD}"; then
+                ACTION_TAKEN="Queued auto-merge (--${MERGE_METHOD})"
+              else
+                MERGE_STATE="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json mergeStateStatus --jq '.mergeStateStatus')"
+                if [ "$MERGE_STATE" = "CLEAN" ]; then
+                  gh pr merge "$PR_NUMBER" --repo "$GH_REPO" "--${MERGE_METHOD}"
+                  ACTION_TAKEN="Merged immediately (already CLEAN, --${MERGE_METHOD})"
+                else
+                  echo "::warning::Could not enable auto-merge (mergeStateStatus=${MERGE_STATE})"
+                  ACTION_TAKEN="Auto-merge queue deferred (mergeStateStatus=${MERGE_STATE})"
+                fi
+              fi
+            else
+              echo "::warning::Repository has allow_auto_merge disabled; labeled only."
+              ACTION_TAKEN="Labeled only (allow_auto_merge is disabled)"
+            fi
+          elif [ "$TIER" = "tier-3" ]; then
+            ensure_label "breaking-candidate" "B60205" "Major dependency update requiring manual review"
+            ensure_label "needs-review" "FBCA04" "Dependency update requiring human review"
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "breaking-candidate,needs-review"
+            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "auto-merge-tier-1" 2>/dev/null; then :; fi
+            if gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto 2>/dev/null; then :; fi
+            ACTION_TAKEN="Labeled breaking-candidate + needs-review (auto-merge blocked)"
+          else
+            ensure_label "needs-review" "FBCA04" "Dependency update requiring human review"
+            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "needs-review"
+            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "auto-merge-tier-1" 2>/dev/null; then :; fi
+            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "breaking-candidate" 2>/dev/null; then :; fi
+            if gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto 2>/dev/null; then :; fi
+            ACTION_TAKEN="Labeled needs-review (auto-merge blocked)"
+          fi
+
+          {
+            echo "### Dependabot Tiered Auto-Merge Summary"
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **PR** | #${PR_NUMBER} |"
+            echo "| **Ecosystem** | \`${ECOSYSTEM:-unknown}\` |"
+            echo "| **Packages** | \`${DEPENDENCY_NAMES:-unknown}\` |"
+            echo "| **Update Type** | \`${UPDATE_TYPE:-unknown}\` |"
+            echo "| **Dependency Type** | \`${DEPENDENCY_TYPE:-unknown}\` |"
+            echo "| **High-Risk Match** | \`${HIGH_RISK_MATCH}\` ${MATCHED_PACKAGES:+(${MATCHED_PACKAGES})} |"
+            echo "| **Assigned Tier** | **${TIER}** |"
+            echo "| **Reason** | ${REASON} |"
+            echo "| **Action** | ${ACTION_TAKEN} |"
+          } >> "$GITHUB_STEP_SUMMARY"
