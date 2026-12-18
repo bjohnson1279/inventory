@@ -39,7 +39,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
-          ALLOW_AUTO_MERGE: ${{ github.event.repository.allow_auto_merge }}
           WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           WORKFLOW_RUN_PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
           INPUT_PR_NUMBER: ${{ inputs.pr-number }}
@@ -56,7 +55,6 @@ jobs:
 
           REPO = os.environ["GH_REPO"]
           EVENT_NAME = os.environ["EVENT_NAME"]
-          ALLOW_AUTO_MERGE = os.environ.get("ALLOW_AUTO_MERGE", "").lower() == "true"
           HEAD_BRANCH = os.environ.get("WORKFLOW_RUN_HEAD_BRANCH", "").strip()
           WORKFLOW_RUN_PRS_RAW = os.environ.get("WORKFLOW_RUN_PRS_JSON", "[]")
           INPUT_PR_NUMBER = os.environ.get("INPUT_PR_NUMBER", "").strip()
@@ -82,6 +80,8 @@ jobs:
           def gh_api_json(endpoint):
               proc = run_gh(["api", endpoint])
               return json.loads(proc.stdout)
+
+          ALLOW_AUTO_MERGE = bool(gh_api_json(f"repos/{REPO}").get("allow_auto_merge", False))
 
           def ensure_label(name, color, description):
               run_gh([
