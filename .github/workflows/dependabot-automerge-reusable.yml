@@ -13,170 +13,294 @@ on:
         required: false
         type: string
         default: "squash"
+      pr-number:
+        description: "Optional specific Dependabot PR number (used by workflow_dispatch)"
+        required: false
+        type: string
+        default: ""
 
 jobs:
   triage-and-automerge:
     name: Dependabot Tiered Auto-Merge
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    if: github.event_name == 'pull_request_target' && github.actor == 'dependabot[bot]'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.actor.login == 'dependabot[bot]')
     permissions:
       contents: write
       pull-requests: write
       issues: write
     steps:
-      - name: Fetch Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v2
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Classify PR tier and apply labels / auto-merge policy
+      - name: Classify Dependabot PR(s) and apply tiered labels / auto-merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          ALLOW_AUTO_MERGE: ${{ github.event.repository.allow_auto_merge }}
-          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
-          DEPENDENCY_TYPE: ${{ steps.metadata.outputs.dependency-type }}
-          DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
-          ECOSYSTEM: ${{ steps.metadata.outputs.package-ecosystem }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_RUN_PRS_JSON: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+          INPUT_PR_NUMBER: ${{ inputs.pr-number }}
           HIGH_RISK_PACKAGES: ${{ inputs.high-risk-packages }}
           MERGE_METHOD: ${{ inputs.merge-method }}
         run: |
-          set -euo pipefail
+          python3 - <<'PY'
+          import fnmatch
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
 
-          case "$MERGE_METHOD" in
-            squash|merge|rebase) ;;
-            *)
-              echo "::error::Invalid merge-method '$MERGE_METHOD' (expected squash, merge, or rebase)."
-              exit 1
-              ;;
-          esac
+          REPO = os.environ["GH_REPO"]
+          EVENT_NAME = os.environ["EVENT_NAME"]
+          HEAD_BRANCH = os.environ.get("WORKFLOW_RUN_HEAD_BRANCH", "").strip()
+          WORKFLOW_RUN_PRS_RAW = os.environ.get("WORKFLOW_RUN_PRS_JSON", "[]")
+          INPUT_PR_NUMBER = os.environ.get("INPUT_PR_NUMBER", "").strip()
+          HIGH_RISK_PATTERNS = [
+              p.strip() for p in os.environ.get("HIGH_RISK_PACKAGES", "").split(",") if p.strip()
+          ]
+          MERGE_METHOD = os.environ.get("MERGE_METHOD", "squash").strip()
 
-          trim() {
-            local s="$1"
-            s="${s#"${s%%[![:space:]]*}"}"
-            s="${s%"${s##*[![:space:]]}"}"
-            printf '%s' "$s"
-          }
+          if MERGE_METHOD not in {"squash", "merge", "rebase"}:
+              print(f"::error::Invalid merge-method '{MERGE_METHOD}'")
+              sys.exit(1)
 
-          ensure_label() {
-            local name="$1"
-            local color="$2"
-            local desc="$3"
-            gh label create "$name" --repo "$GH_REPO" --color "$color" --description "$desc" --force >/dev/null
-          }
+          def run_gh(args, check=True):
+              proc = subprocess.run(
+                  ["gh", *args],
+                  capture_output=True,
+                  text=True,
+              )
+              if check and proc.returncode != 0:
+                  raise RuntimeError(f"gh {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+              return proc
 
-          # Check if any updated dependency matches a high-risk package pattern
-          HIGH_RISK_MATCH="false"
-          MATCHED_PACKAGES=""
-          if [ -n "$HIGH_RISK_PACKAGES" ] && [ -n "$DEPENDENCY_NAMES" ]; then
-            IFS=',' read -r -a DEPS <<< "$DEPENDENCY_NAMES"
-            IFS=',' read -r -a PATTERNS <<< "$HIGH_RISK_PACKAGES"
-            for raw_dep in "${DEPS[@]}"; do
-              dep="$(trim "$raw_dep")"
-              [ -z "$dep" ] && continue
-              for raw_pat in "${PATTERNS[@]}"; do
-                pat="$(trim "$raw_pat")"
-                [ -z "$pat" ] && continue
-                # Intentional unquoted RHS for glob matching (e.g., @prisma/*)
-                if [[ "$dep" == $pat ]]; then
-                  HIGH_RISK_MATCH="true"
-                  MATCHED_PACKAGES="${MATCHED_PACKAGES:+${MATCHED_PACKAGES}, }${dep}"
-                  break
-                fi
-              done
-            done
-          fi
+          def gh_api_json(endpoint):
+              proc = run_gh(["api", endpoint])
+              return json.loads(proc.stdout)
 
-          # Tier classification:
-          #   Tier 1 (auto-merge once required CI checks pass):
-          #     - Any semver-patch update (includes security patches)
-          #     - semver-minor updates for direct:development, indirect, or github_actions
-          #       (unless matched by high-risk-packages)
-          #   Tier 2 (human review):
-          #     - semver-minor on direct:production, docker, or high-risk-packages
-          #     - Non-semver / digest / unknown update types
-          #   Tier 3 (breaking candidate, human review):
-          #     - Any semver-major update
-          TIER="tier-2"
-          REASON="Requires manual review"
+          ALLOW_AUTO_MERGE = bool(gh_api_json(f"repos/{REPO}").get("allow_auto_merge", False))
 
-          if [ "$UPDATE_TYPE" = "version-update:semver-major" ]; then
-            TIER="tier-3"
-            REASON="Major version bump (breaking-candidate)"
-          elif [ "$UPDATE_TYPE" = "version-update:semver-patch" ]; then
-            TIER="tier-1"
-            REASON="Semver patch update (safe for CI-gated auto-merge)"
-          elif [ "$UPDATE_TYPE" = "version-update:semver-minor" ]; then
-            if [ "$HIGH_RISK_MATCH" = "true" ]; then
-              TIER="tier-2"
-              REASON="Minor bump touches high-risk package(s): ${MATCHED_PACKAGES}"
-            elif [ "$DEPENDENCY_TYPE" = "direct:development" ] || [ "$DEPENDENCY_TYPE" = "indirect" ] || [ "$ECOSYSTEM" = "github_actions" ]; then
-              TIER="tier-1"
-              REASON="Semver minor update in ${DEPENDENCY_TYPE:-$ECOSYSTEM} scope"
-            else
-              TIER="tier-2"
-              REASON="Semver minor update in ${DEPENDENCY_TYPE:-$ECOSYSTEM} scope"
-            fi
-          else
-            TIER="tier-2"
-            REASON="Non-semver or unclassified update type (${UPDATE_TYPE:-empty})"
-          fi
+          def ensure_label(name, color, description):
+              run_gh([
+                  "label", "create", name,
+                  "--repo", REPO,
+                  "--color", color,
+                  "--description", description,
+                  "--force",
+              ])
 
-          ACTION_TAKEN="none"
+          def parse_dependabot_metadata(commit_messages):
+              entries = []
+              for msg in commit_messages:
+                  m = re.search(
+                      r"(?ms)^---\r?\n(updated-dependencies:\r?\n.*?)^\.\.\.\r?$",
+                      msg,
+                  )
+                  if not m:
+                      continue
+                  block = m.group(1)
+                  current = None
+                  for raw_line in block.splitlines():
+                      line = raw_line.strip()
+                      if not line or line == "updated-dependencies:":
+                          continue
+                      if line.startswith("- "):
+                          if current:
+                              entries.append(current)
+                          current = {}
+                          line = line[2:].strip()
+                      if ":" in line and current is not None:
+                          k, v = line.split(":", 1)
+                          v = v.strip().strip("'\"")
+                          current[k.strip()] = v
+                  if current:
+                      entries.append(current)
+              return entries
 
-          if [ "$TIER" = "tier-1" ]; then
-            ensure_label "auto-merge-tier-1" "0E8A16" "Eligible for CI-gated Dependabot auto-merge"
-            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "auto-merge-tier-1"
-            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "needs-review" 2>/dev/null; then :; fi
-            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "breaking-candidate" 2>/dev/null; then :; fi
+          def resolve_target_pr_numbers():
+              if EVENT_NAME == "workflow_dispatch":
+                  if INPUT_PR_NUMBER:
+                      return [int(INPUT_PR_NUMBER)]
+                  prs = gh_api_json(f"repos/{REPO}/pulls?state=open&per_page=100")
+                  return [
+                      pr["number"]
+                      for pr in prs
+                      if (pr.get("user") or {}).get("login") == "dependabot[bot]"
+                  ]
 
-            if [ "$ALLOW_AUTO_MERGE" = "true" ]; then
-              if gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --auto "--${MERGE_METHOD}"; then
-                ACTION_TAKEN="Queued auto-merge (--${MERGE_METHOD})"
-              else
-                MERGE_STATE="$(gh pr view "$PR_NUMBER" --repo "$GH_REPO" --json mergeStateStatus --jq '.mergeStateStatus')"
-                if [ "$MERGE_STATE" = "CLEAN" ]; then
-                  gh pr merge "$PR_NUMBER" --repo "$GH_REPO" "--${MERGE_METHOD}"
-                  ACTION_TAKEN="Merged immediately (already CLEAN, --${MERGE_METHOD})"
-                else
-                  echo "::warning::Could not enable auto-merge (mergeStateStatus=${MERGE_STATE})"
-                  ACTION_TAKEN="Auto-merge queue deferred (mergeStateStatus=${MERGE_STATE})"
-                fi
-              fi
-            else
-              echo "::warning::Repository has allow_auto_merge disabled; labeled only."
-              ACTION_TAKEN="Labeled only (allow_auto_merge is disabled)"
-            fi
-          elif [ "$TIER" = "tier-3" ]; then
-            ensure_label "breaking-candidate" "B60205" "Major dependency update requiring manual review"
-            ensure_label "needs-review" "FBCA04" "Dependency update requiring human review"
-            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "breaking-candidate,needs-review"
-            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "auto-merge-tier-1" 2>/dev/null; then :; fi
-            if gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto 2>/dev/null; then :; fi
-            ACTION_TAKEN="Labeled breaking-candidate + needs-review (auto-merge blocked)"
-          else
-            ensure_label "needs-review" "FBCA04" "Dependency update requiring human review"
-            gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --add-label "needs-review"
-            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "auto-merge-tier-1" 2>/dev/null; then :; fi
-            if gh pr edit "$PR_NUMBER" --repo "$GH_REPO" --remove-label "breaking-candidate" 2>/dev/null; then :; fi
-            if gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto 2>/dev/null; then :; fi
-            ACTION_TAKEN="Labeled needs-review (auto-merge blocked)"
-          fi
+              # workflow_run event
+              nums = []
+              try:
+                  pr_list = json.loads(WORKFLOW_RUN_PRS_RAW or "[]")
+                  if isinstance(pr_list, list):
+                      nums = [int(p["number"]) for p in pr_list if isinstance(p, dict) and p.get("number")]
+              except Exception:
+                  nums = []
 
-          {
-            echo "### Dependabot Tiered Auto-Merge Summary"
-            echo "| Field | Value |"
-            echo "| :--- | :--- |"
-            echo "| **PR** | #${PR_NUMBER} |"
-            echo "| **Ecosystem** | \`${ECOSYSTEM:-unknown}\` |"
-            echo "| **Packages** | \`${DEPENDENCY_NAMES:-unknown}\` |"
-            echo "| **Update Type** | \`${UPDATE_TYPE:-unknown}\` |"
-            echo "| **Dependency Type** | \`${DEPENDENCY_TYPE:-unknown}\` |"
-            echo "| **High-Risk Match** | \`${HIGH_RISK_MATCH}\` ${MATCHED_PACKAGES:+(${MATCHED_PACKAGES})} |"
-            echo "| **Assigned Tier** | **${TIER}** |"
-            echo "| **Reason** | ${REASON} |"
-            echo "| **Action** | ${ACTION_TAKEN} |"
-          } >> "$GITHUB_STEP_SUMMARY"
+              if not nums and HEAD_BRANCH:
+                  prs = gh_api_json(f"repos/{REPO}/pulls?state=open&per_page=100")
+                  nums = [
+                      pr["number"]
+                      for pr in prs
+                      if (pr.get("user") or {}).get("login") == "dependabot[bot]"
+                      and (pr.get("head") or {}).get("ref") == HEAD_BRANCH
+                  ]
+              return nums
+
+          def classify_pr(pr_number):
+              pr = gh_api_json(f"repos/{REPO}/pulls/{pr_number}")
+              author = (pr.get("user") or {}).get("login", "")
+              if pr.get("state") != "open":
+                  return (pr_number, "skipped", "PR is not open", "", "", "", "none")
+              if author != "dependabot[bot]":
+                  return (pr_number, "skipped", f"Author is '{author}', not dependabot[bot]", "", "", "", "none")
+
+              commits = gh_api_json(f"repos/{REPO}/pulls/{pr_number}/commits?per_page=100")
+              if not commits:
+                  return (pr_number, "tier-2", "No commits found on PR", "", "", "", "needs-review")
+
+              for c in commits:
+                  c_author = (c.get("author") or {}).get("login", "")
+                  verified = ((c.get("commit") or {}).get("verification") or {}).get("verified", False)
+                  if c_author != "dependabot[bot]" or not verified:
+                      return (
+                          pr_number,
+                          "tier-2",
+                          f"Unverified or non-Dependabot commit detected (author={c_author}, verified={verified})",
+                          "",
+                          "",
+                          "",
+                          "needs-review",
+                      )
+
+              head_ref = (pr.get("head") or {}).get("ref", "")
+              ecosystem = ""
+              if head_ref.startswith("dependabot/"):
+                  parts = head_ref.split("/")
+                  if len(parts) >= 2:
+                      ecosystem = parts[1]
+
+              messages = [(c.get("commit") or {}).get("message", "") for c in commits]
+              entries = parse_dependabot_metadata(messages)
+              if not entries:
+                  return (
+                      pr_number,
+                      "tier-2",
+                      "Could not parse Dependabot YAML metadata from commit(s)",
+                      ecosystem,
+                      "",
+                      "",
+                      "needs-review",
+                  )
+
+              dep_names = sorted({e.get("dependency-name", "") for e in entries if e.get("dependency-name")})
+              update_types = sorted({e.get("update-type", "") for e in entries if e.get("update-type")})
+              dep_types = sorted({e.get("dependency-type", "") for e in entries if e.get("dependency-type")})
+
+              high_risk_hits = sorted({
+                  name
+                  for name in dep_names
+                  for pat in HIGH_RISK_PATTERNS
+                  if fnmatch.fnmatch(name, pat)
+              })
+
+              if any(e.get("update-type") == "version-update:semver-major" for e in entries):
+                  tier = "tier-3"
+                  reason = "Major version bump (breaking-candidate)"
+              elif all(e.get("update-type") == "version-update:semver-patch" for e in entries):
+                  tier = "tier-1"
+                  reason = "All updates are semver-patch (safe for CI-gated auto-merge)"
+              elif all(e.get("update-type") in {"version-update:semver-patch", "version-update:semver-minor"} for e in entries):
+                  if high_risk_hits:
+                      tier = "tier-2"
+                      reason = f"Minor bump touches high-risk package(s): {', '.join(high_risk_hits)}"
+                  else:
+                      minor_entries = [e for e in entries if e.get("update-type") == "version-update:semver-minor"]
+                      if all(
+                          e.get("dependency-type") in {"direct:development", "indirect"}
+                          or ecosystem == "github_actions"
+                          for e in minor_entries
+                      ):
+                          tier = "tier-1"
+                          reason = f"Semver minor/patch update in {', '.join(dep_types) or ecosystem} scope"
+                      else:
+                          tier = "tier-2"
+                          reason = f"Semver minor update in {', '.join(dep_types) or ecosystem} scope"
+              else:
+                  tier = "tier-2"
+                  reason = f"Non-semver or unclassified update type ({', '.join(update_types) or 'empty'})"
+
+              return (
+                  pr_number,
+                  tier,
+                  reason,
+                  ecosystem,
+                  ", ".join(dep_names),
+                  ", ".join(update_types),
+                  ", ".join(dep_types),
+              )
+
+          def apply_policy(pr_number, tier):
+              if tier == "skipped":
+                  return "Skipped"
+
+              if tier == "tier-1":
+                  ensure_label("auto-merge-tier-1", "0E8A16", "Eligible for CI-gated Dependabot auto-merge")
+                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--add-label", "auto-merge-tier-1"])
+                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "needs-review"], check=False)
+                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "breaking-candidate"], check=False)
+                  if not ALLOW_AUTO_MERGE:
+                      return "Labeled only (allow_auto_merge disabled)"
+                  proc = run_gh(["pr", "merge", str(pr_number), "--repo", REPO, "--auto", f"--{MERGE_METHOD}"], check=False)
+                  if proc.returncode == 0:
+                      return f"Queued auto-merge (--{MERGE_METHOD})"
+                  view = run_gh(["pr", "view", str(pr_number), "--repo", REPO, "--json", "mergeStateStatus"], check=False)
+                  state = ""
+                  if view.returncode == 0:
+                      state = json.loads(view.stdout).get("mergeStateStatus", "")
+                  if state == "CLEAN":
+                      run_gh(["pr", "merge", str(pr_number), "--repo", REPO, f"--{MERGE_METHOD}"])
+                      return f"Merged immediately (CLEAN, --{MERGE_METHOD})"
+                  return f"Auto-merge deferred (mergeStateStatus={state or 'unknown'})"
+
+              if tier == "tier-3":
+                  ensure_label("breaking-candidate", "B60205", "Major dependency update requiring manual review")
+                  ensure_label("needs-review", "FBCA04", "Dependency update requiring human review")
+                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--add-label", "breaking-candidate,needs-review"])
+                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "auto-merge-tier-1"], check=False)
+                  run_gh(["pr", "merge", str(pr_number), "--repo", REPO, "--disable-auto"], check=False)
+                  return "Labeled breaking-candidate + needs-review (auto-merge blocked)"
+
+              ensure_label("needs-review", "FBCA04", "Dependency update requiring human review")
+              run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--add-label", "needs-review"])
+              run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "auto-merge-tier-1"], check=False)
+              run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "breaking-candidate"], check=False)
+              run_gh(["pr", "merge", str(pr_number), "--repo", REPO, "--disable-auto"], check=False)
+              return "Labeled needs-review (auto-merge blocked)"
+
+          target_prs = resolve_target_pr_numbers()
+          rows = []
+          for num in target_prs:
+              pr_num, tier, reason, eco, pkgs, utypes, dtypes = classify_pr(num)
+              action = apply_policy(pr_num, tier)
+              rows.append((pr_num, eco, pkgs, utypes, dtypes, tier, reason, action))
+              print(f"PR #{pr_num}: tier={tier} | {reason} | {action}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("### Dependabot Tiered Auto-Merge Summary\n\n")
+                  if not rows:
+                      f.write("No open Dependabot PRs matched for triage.\n")
+                  else:
+                      f.write("| PR | Ecosystem | Packages | Update Type | Scope | Tier | Reason | Action |\n")
+                      f.write("| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
+                      for pr_num, eco, pkgs, utypes, dtypes, tier, reason, action in rows:
+                          f.write(
+                              f"| #{pr_num} | `{eco or 'unknown'}` | `{pkgs or 'unknown'}` | "
+                              f"`{utypes or 'unknown'}` | `{dtypes or 'unknown'}` | **{tier}** | {reason} | {action} |\n"
+                          )
+          PY
