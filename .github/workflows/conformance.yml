@@ -238,7 +238,7 @@ jobs:
         run: python -m pytest tests/harness/test_canonical_schema.py tests/harness/test_canonical_import.py tests/database/test_shared_ledger_compat.py -q --tb=short --junitxml=database-results.xml
       - name: Upload database contract results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: database-contract-results
           path: database-results.xml
@@ -313,7 +313,7 @@ jobs:
 
       - name: Upload canonical conformance results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: canonical-conformance-results
           path: canonical-conformance-results.xml
@@ -335,7 +335,7 @@ jobs:
           
       - name: Upload Conformance Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: conformance-report
           path: conformance-report/conformance-report.json
