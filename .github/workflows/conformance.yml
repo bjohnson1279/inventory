@@ -33,7 +33,7 @@ jobs:
           echo "No conflict markers detected."
       
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -89,7 +89,7 @@ jobs:
 
       - name: Setup Python (for Python)
         if: matrix.backend == 'python-ddd-inventory'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           
@@ -181,7 +181,7 @@ jobs:
 
       - name: Setup Python (for Python Tests)
         if: matrix.backend == 'python-ddd-inventory'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
           
@@ -202,7 +202,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/fetch-submodules
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
       - run: python -m pip install -r tests/conformance/requirements.txt
@@ -229,7 +229,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/fetch-submodules
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: python -m pip install -r database/requirements.txt pytest pytest-asyncio
@@ -267,7 +267,7 @@ jobs:
           paths: gql-ddd-inventory js-ddd-inventory php-ddd-inventory python-ddd-inventory react-ddd-inventory-client
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
