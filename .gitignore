@@ -76,3 +76,6 @@ patch.diff
 # Python coverage data
 .coverage
 .coverage.*
+
+# PHPUnit result cache written by the coverage fixture run
+.phpunit.result.cache
