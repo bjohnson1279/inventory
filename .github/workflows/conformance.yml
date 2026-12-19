@@ -59,7 +59,7 @@ jobs:
       
       - name: Setup Node.js (for TS)
         if: matrix.backend != 'php-ddd-inventory' && matrix.backend != 'python-ddd-inventory'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'npm'
@@ -130,7 +130,7 @@ jobs:
       
       - name: Setup Node.js
         if: matrix.backend != 'php-ddd-inventory' && matrix.backend != 'python-ddd-inventory'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'npm'
@@ -272,7 +272,7 @@ jobs:
           python-version: '3.12'
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
 
