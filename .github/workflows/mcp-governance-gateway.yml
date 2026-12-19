@@ -83,9 +83,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # The sandbox image builds from mcp-governance-gateway only; no submodules needed.
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Build Non-Root Sandbox Base Image
         run: |
