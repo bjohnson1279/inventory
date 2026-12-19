@@ -60,7 +60,7 @@ jobs:
               args+=(--filter testFirstOutcome)
             fi
             php -d memory_limit=1536M php-ddd-inventory/vendor/bin/phpunit --configuration "$fixture/phpunit.xml" \
-              --coverage-php "$RUNNER_TEMP/fixture-$mode.php" "${args[@]}" "$fixture/BranchCoverageFixtureTest.php"
+              --coverage-filter "$fixture/src" --path-coverage --coverage-php "$RUNNER_TEMP/fixture-$mode.php" "${args[@]}" "$fixture/BranchCoverageFixtureTest.php"
             php scripts/export_php_branch_coverage.php php-ddd-inventory/vendor/autoload.php "$fixture" \
               "$(git rev-parse HEAD)" "$RUNNER_TEMP/fixture-$mode.php" "coverage-baseline/fixture-$mode.json"
           done
