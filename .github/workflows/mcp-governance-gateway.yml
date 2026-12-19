@@ -83,8 +83,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      # The sandbox image builds from mcp-governance-gateway only; no submodules needed.
       - uses: actions/checkout@v4
+      # The hardening smoke test runs scripts/lint_schema_drift.py, which reads backend specs.
+      - uses: ./.github/actions/fetch-submodules
 
       - name: Build Non-Root Sandbox Base Image
         run: |
