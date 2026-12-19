@@ -148,7 +148,7 @@ jobs:
 
       - name: Cache Composer dependencies
         if: matrix.backend == 'php-ddd-inventory'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.composer-cache.outputs.dir }}
           key: ${{ runner.os }}-composer-${{ hashFiles('php-ddd-inventory/composer.lock') }}
