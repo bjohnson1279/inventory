@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Read by PHPUnit 9 (<coverage><include>) and PHPUnit 10+ (<source>), so the
+     fixture works on either side of a php-ddd-inventory pointer bump. -->
 <phpunit cacheResult="false">
     <coverage pathCoverage="true">
         <include>
             <directory suffix=".php">src</directory>
         </include>
     </coverage>
+    <source>
+        <include>
+            <directory suffix=".php">src</directory>
+        </include>
+    </source>
 </phpunit>
