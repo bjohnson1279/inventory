@@ -62,9 +62,8 @@ export function generatePrExplainabilitySummary(input: PrSummaryInput): string {
     const junitCell = v.junit
       ? `${v.junit.passed}/${v.junit.tests} (${v.junit.failures} fail, ${v.junit.skipped} skip)`
       : 'n/a';
-    const safeCmd = v.exactCommand.replace(/\|/g, '\\|');
     lines.push(
-      `| \`${v.target}\` | ${v.passed ? 'PASS' : 'FAIL'} | \`${v.exitCode}\` | ${v.postgresSidecar ? 'Yes' : 'No'} | ${junitCell} | ${v.durationMs}ms | \`${safeCmd}\` |`,
+      `| ${tableCode(v.target)} | ${v.passed ? 'PASS' : 'FAIL'} | \`${v.exitCode}\` | ${v.postgresSidecar ? 'Yes' : 'No'} | ${junitCell} | ${v.durationMs}ms | ${tableCode(v.exactCommand)} |`,
     );
   }
 
@@ -79,4 +78,19 @@ export function generatePrExplainabilitySummary(input: PrSummaryInput): string {
   );
 
   return lines.join('\n');
+}
+
+/**
+ * Renders a value as an inline code span that is safe inside a GFM table cell.
+ * Backslashes are escaped before pipes so an input like `a\|b` cannot turn the
+ * added escape into a literal backslash followed by a live cell delimiter.
+ * Newlines are flattened, and the fence is one backtick longer than any run of
+ * backticks in the value so it cannot close the span early.
+ */
+export function tableCode(value: string): string {
+  const escaped = value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  const longestRun = Math.max(0, ...(escaped.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = '`'.repeat(longestRun + 1);
+  const pad = escaped.startsWith('`') || escaped.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${escaped}${pad}${fence}`;
 }

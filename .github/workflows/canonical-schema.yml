@@ -6,6 +6,9 @@ on:
   pull_request:
     paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'scripts/bootstrap_canonical_runtime.py', 'docker-compose.canonical.yml', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml', 'python-ddd-inventory', 'js-ddd-inventory', 'gql-ddd-inventory', 'php-ddd-inventory']
 
+permissions:
+  contents: read
+
 jobs:
   schema:
     runs-on: ubuntu-latest
