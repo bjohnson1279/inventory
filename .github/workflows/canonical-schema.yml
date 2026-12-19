@@ -25,17 +25,18 @@ jobs:
       CANONICAL_SCHEMA_TEST_DATABASE_URL: postgresql://schema_test:schema_test@127.0.0.1:5432/schema_test
     steps:
       - uses: actions/checkout@v7
+      - uses: ./.github/actions/fetch-submodules
         with:
-          submodules: true
+          paths: gql-ddd-inventory js-ddd-inventory php-ddd-inventory python-ddd-inventory
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '20'
       - uses: shivammathur/setup-php@v2
         with:
-          php-version: '8.2'
+          php-version: '8.4'
           extensions: pdo_pgsql, mbstring
       - name: Install Python dependencies
         run: python -m pip install -r database/requirements.txt "sqlalchemy[asyncio]>=2.0.0" "asyncpg>=0.29.0" fastapi httpx pyjwt pytest pytest-asyncio
