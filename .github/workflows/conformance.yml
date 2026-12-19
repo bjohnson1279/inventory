@@ -21,8 +21,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: ./.github/actions/fetch-submodules
 
       - name: Check for Merge Conflict Markers
         run: |
@@ -54,12 +53,13 @@ jobs:
         backend: [gql-ddd-inventory, js-ddd-inventory, php-ddd-inventory, python-ddd-inventory]
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/fetch-submodules
         with:
-          submodules: recursive
+          paths: ${{ matrix.backend }}
       
       - name: Setup Node.js (for TS)
         if: matrix.backend != 'php-ddd-inventory' && matrix.backend != 'python-ddd-inventory'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'npm'
@@ -124,12 +124,13 @@ jobs:
           --health-retries 5
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/fetch-submodules
         with:
-          submodules: recursive
+          paths: ${{ matrix.backend }}
       
       - name: Setup Node.js
         if: matrix.backend != 'php-ddd-inventory' && matrix.backend != 'python-ddd-inventory'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'npm'
@@ -148,7 +149,7 @@ jobs:
 
       - name: Cache Composer dependencies
         if: matrix.backend == 'php-ddd-inventory'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ steps.composer-cache.outputs.dir }}
           key: ${{ runner.os }}-composer-${{ hashFiles('php-ddd-inventory/composer.lock') }}
@@ -200,8 +201,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: ./.github/actions/fetch-submodules
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -228,8 +228,7 @@ jobs:
       CONFORMANCE_LEDGER_DATABASE_URL: postgresql://schema_test:schema_test@127.0.0.1:5432/schema_test
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: ./.github/actions/fetch-submodules
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -238,7 +237,7 @@ jobs:
         run: python -m pytest tests/harness/test_canonical_schema.py tests/harness/test_canonical_import.py tests/database/test_shared_ledger_compat.py -q --tb=short --junitxml=database-results.xml
       - name: Upload database contract results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: database-contract-results
           path: database-results.xml
@@ -263,8 +262,9 @@ jobs:
       CANONICAL_SCHEMA_TEST_DATABASE_URL: postgresql://schema_test:schema_test@127.0.0.1:5432/schema_test
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/fetch-submodules
         with:
-          submodules: recursive
+          paths: gql-ddd-inventory js-ddd-inventory php-ddd-inventory python-ddd-inventory react-ddd-inventory-client
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -272,7 +272,7 @@ jobs:
           python-version: '3.12'
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
 
@@ -313,7 +313,7 @@ jobs:
 
       - name: Upload canonical conformance results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: canonical-conformance-results
           path: canonical-conformance-results.xml
@@ -326,8 +326,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+      - uses: ./.github/actions/fetch-submodules
       
       - name: Run Docker Compose
         run: |
@@ -335,7 +334,7 @@ jobs:
           
       - name: Upload Conformance Report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: conformance-report
           path: conformance-report/conformance-report.json

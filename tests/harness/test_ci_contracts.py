@@ -64,7 +64,9 @@ def test_schema_lint_checks_committed_specs_without_regenerating_them():
 
     steps = lint['steps']
     assert steps[0]['uses'].startswith('actions/checkout@')
-    assert steps[0]['with']['submodules'] == 'recursive'
+    # The lint reads every backend's committed spec, so all submodules are fetched.
+    assert steps[1]['uses'] == './.github/actions/fetch-submodules'
+    assert not steps[1].get('with', {}).get('paths')
     commands = [step['run'] for step in steps if 'run' in step]
     assert 'python scripts/lint_schema_drift.py' in commands
     assert all('generate_openapi.py' not in command for command in commands)
@@ -86,3 +88,16 @@ def test_submodule_updates_use_pull_requests_and_explicitly_start_ci():
     assert 'create-pull-request@' in text and 'git push origin main' not in text
     assert 'gh workflow run conformance.yml' in text
     assert 'workflow_dispatch' in workflow('.github/workflows/conformance.yml')['on']
+
+
+def test_pull_request_workflows_fetch_submodules_with_retry():
+    """actions/checkout fetches submodules once with no retry; one slow GitHub
+    answer then fails the whole run. PR workflows use the retrying action."""
+    for name in ('conformance.yml', 'canonical-schema.yml', 'mcp-governance-gateway.yml'):
+        for job in workflow(f'.github/workflows/{name}')['jobs'].values():
+            for step in job['steps']:
+                if step.get('uses', '').startswith('actions/checkout@'):
+                    assert 'submodules' not in step.get('with', {}), (name, job.get('name'))
+    action = yaml.load((ROOT / '.github/actions/fetch-submodules/action.yml').read_text(encoding='utf-8'), Loader=yaml.BaseLoader)
+    script = action['runs']['steps'][0]['run']
+    assert 'FETCH_ATTEMPTS' in script and '--depth 1' in script
