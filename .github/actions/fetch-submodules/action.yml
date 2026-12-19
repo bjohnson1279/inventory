@@ -1,0 +1,51 @@
+name: Fetch submodules with retry
+description: >-
+  Initialise only the submodules a job needs, shallowly, retrying transient
+  GitHub network failures. actions/checkout fetches every submodule once with a
+  5-minute connect timeout and no retry, which fails whole PR runs when GitHub
+  is slow to answer one of the six submodule fetches.
+
+inputs:
+  paths:
+    description: Space-separated submodule paths. Empty means every submodule.
+    required: false
+    default: ''
+  token:
+    description: Token used for the fetch (same default actions/checkout uses).
+    required: false
+    default: ${{ github.token }}
+  attempts:
+    description: Number of attempts before failing.
+    required: false
+    default: '4'
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch submodules
+      shell: bash
+      env:
+        SUBMODULE_PATHS: ${{ inputs.paths }}
+        FETCH_TOKEN: ${{ inputs.token }}
+        FETCH_ATTEMPTS: ${{ inputs.attempts }}
+      run: |
+        set -uo pipefail
+        auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$FETCH_TOKEN" | base64 -w0)"
+        echo "::add-mask::$auth"
+        read -r -a paths <<< "$SUBMODULE_PATHS"
+        for attempt in $(seq 1 "$FETCH_ATTEMPTS"); do
+          # Abort a stalled transfer after 30s below 1 KB/s instead of waiting
+          # on git's default; the outer timeout bounds a hung connect.
+          if timeout 180 git \
+              -c "http.https://github.com/.extraheader=$auth" \
+              -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
+              -c protocol.version=2 \
+              submodule update --init --recursive --depth 1 --jobs 4 -- "${paths[@]}"; then
+            git submodule status -- "${paths[@]}"
+            exit 0
+          fi
+          echo "::warning::Submodule fetch attempt $attempt/$FETCH_ATTEMPTS failed; retrying"
+          sleep $((attempt * 15))
+        done
+        echo "::error::Submodule fetch failed after $FETCH_ATTEMPTS attempts"
+        exit 1
