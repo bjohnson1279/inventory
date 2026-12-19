@@ -1,0 +1,172 @@
+name: Dependabot Auto-Update (Reusable)
+
+# Keeps auto-merge-enabled Dependabot PRs current with the default branch.
+#
+# Every repo's ruleset requires branches to be up to date before merging, so a
+# Dependabot PR with auto-merge queued stalls as soon as anything else lands on
+# the default branch. This workflow calls GitHub's "update branch" API for those
+# PRs, which is the same as pressing "Update branch" in the UI.
+#
+# It needs a token that is NOT the repository GITHUB_TOKEN: commits and pushes
+# made with GITHUB_TOKEN do not start new workflow runs, so required checks
+# would never report on the updated head and auto-merge would never fire.
+# Pass a fine-grained personal access token (or GitHub App token) with
+# "Contents: read & write" and "Pull requests: read & write" on the repo as
+# the `automation-token` secret. Without it the job only reports what it
+# would have updated.
+#
+# Default mode is serial ("max-updates: 1"): one PR is brought up to date at a
+# time, and the next one follows when that PR merges (push to the default
+# branch) or on the scheduled sweep. That avoids re-running every PR's CI each
+# time main moves only to have all but one go stale again.
+
+on:
+  workflow_call:
+    inputs:
+      max-updates:
+        description: "How many behind PRs to update per run. A number, or 'all'."
+        required: false
+        type: string
+        default: "1"
+      require-auto-merge:
+        description: "Only update PRs that have auto-merge enabled"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      automation-token:
+        description: "PAT or App token used to update branches (pushes must trigger CI)"
+        required: false
+
+jobs:
+  update-behind-dependabot-prs:
+    name: Update behind Dependabot PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Bring auto-merge Dependabot PRs up to date
+        env:
+          AUTOMATION_TOKEN: ${{ secrets.automation-token }}
+          READ_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MAX_UPDATES: ${{ inputs.max-updates }}
+          REQUIRE_AUTO_MERGE: ${{ inputs.require-auto-merge }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+
+          REPO = os.environ["GH_REPO"]
+          AUTOMATION_TOKEN = os.environ.get("AUTOMATION_TOKEN", "").strip()
+          READ_TOKEN = os.environ["READ_TOKEN"]
+          REQUIRE_AUTO_MERGE = os.environ.get("REQUIRE_AUTO_MERGE", "true").lower() == "true"
+          raw_max = os.environ.get("MAX_UPDATES", "1").strip().lower()
+          MAX_UPDATES = None if raw_max == "all" else max(1, int(raw_max or "1"))
+
+          FAILED = {"failure", "cancelled", "timed_out", "action_required", "startup_failure"}
+
+          def gh(args, token=READ_TOKEN, check=True):
+              env = dict(os.environ, GH_TOKEN=token)
+              proc = subprocess.run(["gh", *args], capture_output=True, text=True, env=env)
+              if check and proc.returncode != 0:
+                  raise RuntimeError(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
+              return proc
+
+          def api(endpoint):
+              return json.loads(gh(["api", endpoint]).stdout)
+
+          def pr_detail(number):
+              # mergeable/mergeable_state are computed lazily; poll briefly.
+              for _ in range(5):
+                  pr = api(f"repos/{REPO}/pulls/{number}")
+                  if pr.get("mergeable_state") not in (None, "unknown"):
+                      return pr
+                  time.sleep(3)
+              return pr
+
+          def check_summary(sha):
+              runs = api(f"repos/{REPO}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
+              failed = sorted({r["name"] for r in runs if r.get("conclusion") in FAILED})
+              pending = sorted({r["name"] for r in runs if r.get("status") != "completed"})
+              return failed, pending
+
+          base = api(f"repos/{REPO}")["default_branch"]
+          prs = [
+              p for p in api(f"repos/{REPO}/pulls?state=open&base={base}&per_page=100&sort=created&direction=asc")
+              if (p.get("user") or {}).get("login") == "dependabot[bot]" and not p.get("draft")
+          ]
+
+          rows = []
+          behind, in_flight = [], []
+          for p in prs:
+              num = p["number"]
+              if REQUIRE_AUTO_MERGE and not p.get("auto_merge"):
+                  rows.append((num, "skip", "auto-merge not enabled"))
+                  continue
+              pr = pr_detail(num)
+              sha = pr["head"]["sha"]
+              cmp = api(f"repos/{REPO}/compare/{base}...{sha}")
+              failed, pending = check_summary(sha)
+              if pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty":
+                  rows.append((num, "skip", "merge conflict: comment `@dependabot recreate` or resolve by hand"))
+              elif cmp.get("behind_by", 0) > 0:
+                  # A red PR that is behind may be red only because of a fix
+                  # already on the base branch, so it still gets updated, but
+                  # after every green one.
+                  behind.append((1 if failed else 0, num, sha, cmp["behind_by"], failed))
+              elif failed:
+                  rows.append((num, "skip", f"failing checks: {', '.join(failed)}"))
+              elif pending:
+                  in_flight.append(num)
+                  rows.append((num, "in flight", f"up to date, checks running: {', '.join(pending)}"))
+              else:
+                  rows.append((num, "ok", f"up to date ({pr.get('mergeable_state')})"))
+
+          if MAX_UPDATES is not None and in_flight:
+              budget = max(0, MAX_UPDATES - len(in_flight))
+          else:
+              budget = len(behind) if MAX_UPDATES is None else MAX_UPDATES
+
+          behind.sort(key=lambda b: b[0])
+          for _, num, sha, behind_by, failed in behind:
+              if budget <= 0:
+                  rows.append((num, "queued", f"{behind_by} behind {base}; waits for the PR ahead of it"))
+                  continue
+              if not AUTOMATION_TOKEN:
+                  rows.append((num, "would update", "no automation-token secret; GITHUB_TOKEN pushes don't start CI"))
+                  print(f"::warning::PR #{num} is {behind_by} behind {base} but no automation-token secret is set.")
+                  budget -= 1
+                  continue
+              proc = gh(
+                  ["api", "-X", "PUT", f"repos/{REPO}/pulls/{num}/update-branch",
+                   "-f", f"expected_head_sha={sha}"],
+                  token=AUTOMATION_TOKEN, check=False,
+              )
+              if proc.returncode == 0:
+                  rows.append((num, "updated", f"merged {base} into the PR ({behind_by} commits behind)"))
+                  budget -= 1
+              else:
+                  msg = proc.stderr.strip() or proc.stdout.strip()
+                  rows.append((num, "error", msg[:200]))
+                  print(f"::warning::update-branch failed for #{num}: {msg}")
+
+          for row in rows:
+              print(f"PR #{row[0]}: {row[1]} | {row[2]}")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as f:
+                  f.write("### Dependabot Auto-Update\n\n")
+                  if not rows:
+                      f.write("No open Dependabot PRs.\n")
+                  else:
+                      f.write("| PR | Action | Detail |\n| :--- | :--- | :--- |\n")
+                      for num, action, detail in rows:
+                          f.write(f"| #{num} | {action} | {detail} |\n")
+          PY
