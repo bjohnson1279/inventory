@@ -1,6 +1,6 @@
 # Multi-runtime non-root sandbox image for bjohnson1279/inventory conformance targets.
 # Base target: Node 22 + Python 3.12 + PHP 8.2 (pdo_pgsql, mbstring) + git
-FROM ubuntu:24.04 AS sandbox-base
+FROM ubuntu:26.04 AS sandbox-base
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
