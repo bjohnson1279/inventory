@@ -21,8 +21,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
       - uses: ./.github/actions/fetch-submodules
 
       - name: Check for Merge Conflict Markers
@@ -203,8 +201,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
       - uses: ./.github/actions/fetch-submodules
       - uses: actions/setup-python@v5
         with:
@@ -232,8 +228,6 @@ jobs:
       CONFORMANCE_LEDGER_DATABASE_URL: postgresql://schema_test:schema_test@127.0.0.1:5432/schema_test
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
       - uses: ./.github/actions/fetch-submodules
       - uses: actions/setup-python@v5
         with:
@@ -332,8 +326,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
       - uses: ./.github/actions/fetch-submodules
       
       - name: Run Docker Compose

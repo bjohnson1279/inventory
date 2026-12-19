@@ -84,8 +84,6 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
       # The hardening smoke test runs scripts/lint_schema_drift.py, which reads backend specs.
       - uses: ./.github/actions/fetch-submodules
 
