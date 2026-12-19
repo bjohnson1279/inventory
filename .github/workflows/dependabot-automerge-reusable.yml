@@ -18,6 +18,13 @@ on:
         required: false
         type: string
         default: ""
+    secrets:
+      automation-token:
+        description: >-
+          Optional PAT or App token used to queue auto-merge. A merge queued with
+          GITHUB_TOKEN is attributed to github-actions, and its push to the default
+          branch does not start workflows, so the auto-update workflow would not run.
+        required: false
 
 jobs:
   triage-and-automerge:
@@ -37,6 +44,7 @@ jobs:
       - name: Classify Dependabot PR(s) and apply tiered labels / auto-merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTOMATION_TOKEN: ${{ secrets.automation-token }}
           GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOW_RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -62,16 +70,19 @@ jobs:
               p.strip() for p in os.environ.get("HIGH_RISK_PACKAGES", "").split(",") if p.strip()
           ]
           MERGE_METHOD = os.environ.get("MERGE_METHOD", "squash").strip()
+          AUTOMATION_TOKEN = os.environ.get("AUTOMATION_TOKEN", "").strip()
 
           if MERGE_METHOD not in {"squash", "merge", "rebase"}:
               print(f"::error::Invalid merge-method '{MERGE_METHOD}'")
               sys.exit(1)
 
-          def run_gh(args, check=True):
+          def run_gh(args, check=True, token=None):
+              env = dict(os.environ, GH_TOKEN=token) if token else None
               proc = subprocess.run(
                   ["gh", *args],
                   capture_output=True,
                   text=True,
+                  env=env,
               )
               if check and proc.returncode != 0:
                   raise RuntimeError(f"gh {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
@@ -162,9 +173,26 @@ jobs:
               if not commits:
                   return (pr_number, "tier-2", "No commits found on PR", "", "", "", "needs-review")
 
+              base_ref = (pr.get("base") or {}).get("ref", "")
+              head_ref_name = (pr.get("head") or {}).get("ref", "")
+              update_branch_msg = f"Merge branch '{base_ref}' into {head_ref_name}"
+
+              def is_update_branch_merge(c):
+                  # GitHub's "Update branch" (UI or the auto-update workflow) adds a
+                  # GitHub-signed merge of the base branch. It brings in only commits
+                  # that are already on the base branch, so it doesn't change the tier.
+                  msg = ((c.get("commit") or {}).get("message") or "").splitlines()
+                  return (
+                      len(c.get("parents") or []) == 2
+                      and bool(msg) and msg[0] == update_branch_msg
+                      and ((c.get("commit") or {}).get("committer") or {}).get("name") == "GitHub"
+                  )
+
               for c in commits:
                   c_author = (c.get("author") or {}).get("login", "")
                   verified = ((c.get("commit") or {}).get("verification") or {}).get("verified", False)
+                  if verified and is_update_branch_merge(c):
+                      continue
                   if c_author != "dependabot[bot]" or not verified:
                       return (
                           pr_number,
@@ -254,7 +282,11 @@ jobs:
                   run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "breaking-candidate"], check=False)
                   if not ALLOW_AUTO_MERGE:
                       return "Labeled only (allow_auto_merge disabled)"
-                  proc = run_gh(["pr", "merge", str(pr_number), "--repo", REPO, "--auto", f"--{MERGE_METHOD}"], check=False)
+                  proc = run_gh(
+                      ["pr", "merge", str(pr_number), "--repo", REPO, "--auto", f"--{MERGE_METHOD}"],
+                      check=False,
+                      token=AUTOMATION_TOKEN or None,
+                  )
                   if proc.returncode == 0:
                       return f"Queued auto-merge (--{MERGE_METHOD})"
                   view = run_gh(["pr", "view", str(pr_number), "--repo", REPO, "--json", "mergeStateStatus"], check=False)
@@ -262,7 +294,7 @@ jobs:
                   if view.returncode == 0:
                       state = json.loads(view.stdout).get("mergeStateStatus", "")
                   if state == "CLEAN":
-                      run_gh(["pr", "merge", str(pr_number), "--repo", REPO, f"--{MERGE_METHOD}"])
+                      run_gh(["pr", "merge", str(pr_number), "--repo", REPO, f"--{MERGE_METHOD}"], token=AUTOMATION_TOKEN or None)
                       return f"Merged immediately (CLEAN, --{MERGE_METHOD})"
                   return f"Auto-merge deferred (mergeStateStatus={state or 'unknown'})"
 
