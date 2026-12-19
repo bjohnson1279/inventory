@@ -28,7 +28,7 @@ jobs:
       - uses: ./.github/actions/fetch-submodules
         with:
           paths: gql-ddd-inventory js-ddd-inventory php-ddd-inventory python-ddd-inventory
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
       - uses: actions/setup-node@v7
