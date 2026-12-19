@@ -42,6 +42,12 @@ updates:
       - "dependencies"
       - "npm"
       - "mcp-governance-gateway"
+    ignore:
+      # Every @opentelemetry/sdk-trace-base 2.x release peers on
+      # @opentelemetry/api <1.10.0, so npm ci fails with ERESOLVE on 1.10.
+      # Remove this once an SDK release accepts api 1.10.
+      - dependency-name: "@opentelemetry/api"
+        versions: [">=1.10.0"]
     groups:
       opentelemetry:
         applies-to: version-updates
