@@ -32,7 +32,7 @@ jobs:
         run: git submodule update --init --remote
       - name: Open a pull request instead of pushing to the protected branch
         id: proposal
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
           branch: codex/sync-submodule-pointers
           base: main
