@@ -196,7 +196,7 @@ jobs:
                   if c_author != "dependabot[bot]" or not verified:
                       return (
                           pr_number,
-                          "tier-2",
+                          "blocked",
                           f"Unverified or non-Dependabot commit detected (author={c_author}, verified={verified})",
                           "",
                           "",
@@ -271,47 +271,55 @@ jobs:
                   ", ".join(dep_types),
               )
 
+          def queue_automerge(pr_number):
+              if not ALLOW_AUTO_MERGE:
+                  return "Labeled only (allow_auto_merge disabled)"
+              proc = run_gh(
+                  ["pr", "merge", str(pr_number), "--repo", REPO, "--auto", f"--{MERGE_METHOD}"],
+                  check=False,
+                  token=AUTOMATION_TOKEN or None,
+              )
+              if proc.returncode == 0:
+                  return f"Queued auto-merge (--{MERGE_METHOD})"
+              view = run_gh(["pr", "view", str(pr_number), "--repo", REPO, "--json", "mergeStateStatus"], check=False)
+              state = ""
+              if view.returncode == 0:
+                  state = json.loads(view.stdout).get("mergeStateStatus", "")
+              if state == "CLEAN":
+                  run_gh(["pr", "merge", str(pr_number), "--repo", REPO, f"--{MERGE_METHOD}"], token=AUTOMATION_TOKEN or None)
+                  return f"Merged immediately (CLEAN, --{MERGE_METHOD})"
+              return f"Auto-merge deferred (mergeStateStatus={state or 'unknown'})"
+
           def apply_policy(pr_number, tier):
               if tier == "skipped":
                   return "Skipped"
+
+              if tier == "blocked":
+                  ensure_label("needs-review", "FBCA04", "Dependency update requiring human review")
+                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--add-label", "needs-review"])
+                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "auto-merge-tier-1"], check=False)
+                  run_gh(["pr", "merge", str(pr_number), "--repo", REPO, "--disable-auto"], check=False)
+                  return "Labeled needs-review (auto-merge blocked for unverified/non-Dependabot commit)"
 
               if tier == "tier-1":
                   ensure_label("auto-merge-tier-1", "0E8A16", "Eligible for CI-gated Dependabot auto-merge")
                   run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--add-label", "auto-merge-tier-1"])
                   run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "needs-review"], check=False)
                   run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "breaking-candidate"], check=False)
-                  if not ALLOW_AUTO_MERGE:
-                      return "Labeled only (allow_auto_merge disabled)"
-                  proc = run_gh(
-                      ["pr", "merge", str(pr_number), "--repo", REPO, "--auto", f"--{MERGE_METHOD}"],
-                      check=False,
-                      token=AUTOMATION_TOKEN or None,
-                  )
-                  if proc.returncode == 0:
-                      return f"Queued auto-merge (--{MERGE_METHOD})"
-                  view = run_gh(["pr", "view", str(pr_number), "--repo", REPO, "--json", "mergeStateStatus"], check=False)
-                  state = ""
-                  if view.returncode == 0:
-                      state = json.loads(view.stdout).get("mergeStateStatus", "")
-                  if state == "CLEAN":
-                      run_gh(["pr", "merge", str(pr_number), "--repo", REPO, f"--{MERGE_METHOD}"], token=AUTOMATION_TOKEN or None)
-                      return f"Merged immediately (CLEAN, --{MERGE_METHOD})"
-                  return f"Auto-merge deferred (mergeStateStatus={state or 'unknown'})"
+                  return queue_automerge(pr_number)
 
               if tier == "tier-3":
-                  ensure_label("breaking-candidate", "B60205", "Major dependency update requiring manual review")
-                  ensure_label("needs-review", "FBCA04", "Dependency update requiring human review")
-                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--add-label", "breaking-candidate,needs-review"])
+                  ensure_label("breaking-candidate", "B60205", "Major dependency update (CI-gated auto-merge)")
+                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--add-label", "breaking-candidate"])
                   run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "auto-merge-tier-1"], check=False)
-                  run_gh(["pr", "merge", str(pr_number), "--repo", REPO, "--disable-auto"], check=False)
-                  return "Labeled breaking-candidate + needs-review (auto-merge blocked)"
+                  run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "needs-review"], check=False)
+                  return f"Labeled breaking-candidate; {queue_automerge(pr_number)}"
 
-              ensure_label("needs-review", "FBCA04", "Dependency update requiring human review")
-              run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--add-label", "needs-review"])
-              run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "auto-merge-tier-1"], check=False)
+              ensure_label("auto-merge-tier-2", "1D76DB", "Minor/production dependency update (CI-gated auto-merge)")
+              run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--add-label", "auto-merge-tier-2"])
+              run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "needs-review"], check=False)
               run_gh(["pr", "edit", str(pr_number), "--repo", REPO, "--remove-label", "breaking-candidate"], check=False)
-              run_gh(["pr", "merge", str(pr_number), "--repo", REPO, "--disable-auto"], check=False)
-              return "Labeled needs-review (auto-merge blocked)"
+              return f"Labeled auto-merge-tier-2; {queue_automerge(pr_number)}"
 
           target_prs = resolve_target_pr_numbers()
           rows = []
