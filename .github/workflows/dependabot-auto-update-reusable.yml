@@ -32,7 +32,7 @@ on:
         description: "Only update PRs that have auto-merge enabled"
         required: false
         type: boolean
-        default: true
+        default: false
     secrets:
       automation-token:
         description: "PAT or App token used to update branches (pushes must trigger CI)"
@@ -45,7 +45,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
+      issues: write
     steps:
       - name: Bring auto-merge Dependabot PRs up to date
         env:
@@ -97,6 +98,18 @@ jobs:
               return failed, pending
 
           base = api(f"repos/{REPO}")["default_branch"]
+          base_head = api(f"repos/{REPO}/commits/{base}")
+          base_pushed_at = ((base_head.get("commit") or {}).get("committer") or {}).get("date", "")
+
+          def recently_requested_rebase(num):
+              comments = api(f"repos/{REPO}/issues/{num}/comments?per_page=100")
+              if not comments:
+                  return False
+              last = comments[-1]
+              body = (last.get("body") or "").strip().lower()
+              created_at = last.get("created_at", "")
+              return body == "@dependabot rebase" and created_at >= base_pushed_at
+
           prs = [
               p for p in api(f"repos/{REPO}/pulls?state=open&base={base}&per_page=100&sort=created&direction=asc")
               if (p.get("user") or {}).get("login") == "dependabot[bot]" and not p.get("draft")
@@ -114,12 +127,12 @@ jobs:
               cmp = api(f"repos/{REPO}/compare/{base}...{sha}")
               failed, pending = check_summary(sha)
               if pr.get("mergeable") is False or pr.get("mergeable_state") == "dirty":
-                  rows.append((num, "skip", "merge conflict: comment `@dependabot recreate` or resolve by hand"))
+                  behind.append((2, num, sha, cmp.get("behind_by", 1), failed, True))
               elif cmp.get("behind_by", 0) > 0:
                   # A red PR that is behind may be red only because of a fix
                   # already on the base branch, so it still gets updated, but
                   # after every green one.
-                  behind.append((1 if failed else 0, num, sha, cmp["behind_by"], failed))
+                  behind.append((1 if failed else 0, num, sha, cmp["behind_by"], failed, False))
               elif failed:
                   rows.append((num, "skip", f"failing checks: {', '.join(failed)}"))
               elif pending:
@@ -134,14 +147,27 @@ jobs:
               budget = len(behind) if MAX_UPDATES is None else MAX_UPDATES
 
           behind.sort(key=lambda b: b[0])
-          for _, num, sha, behind_by, failed in behind:
+          for _, num, sha, behind_by, failed, is_dirty in behind:
               if budget <= 0:
                   rows.append((num, "queued", f"{behind_by} behind {base}; waits for the PR ahead of it"))
                   continue
-              if not AUTOMATION_TOKEN:
-                  rows.append((num, "would update", "no automation-token secret; GITHUB_TOKEN pushes don't start CI"))
-                  print(f"::warning::PR #{num} is {behind_by} behind {base} but no automation-token secret is set.")
-                  budget -= 1
+              if not AUTOMATION_TOKEN or is_dirty:
+                  if recently_requested_rebase(num):
+                      rows.append((num, "waiting", f"already requested @dependabot rebase after latest {base} commit"))
+                      budget -= 1
+                      continue
+                  proc = gh(
+                      ["pr", "comment", str(num), "--repo", REPO, "--body", "@dependabot rebase"],
+                      token=AUTOMATION_TOKEN or READ_TOKEN, check=False,
+                  )
+                  if proc.returncode == 0:
+                      reason = "merge conflict" if is_dirty else f"{behind_by} behind {base}"
+                      rows.append((num, "rebased", f"commented `@dependabot rebase` ({reason})"))
+                      budget -= 1
+                  else:
+                      msg = proc.stderr.strip() or proc.stdout.strip()
+                      rows.append((num, "error", msg[:200]))
+                      print(f"::warning::@dependabot rebase comment failed for #{num}: {msg}")
                   continue
               proc = gh(
                   ["api", "-X", "PUT", f"repos/{REPO}/pulls/{num}/update-branch",
