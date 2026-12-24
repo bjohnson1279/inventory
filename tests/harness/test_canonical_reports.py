@@ -197,3 +197,119 @@ def test_executions_are_queued_once_and_immutable_when_finished(app):
         with pytest.raises(psycopg.errors.CheckViolation), conn.transaction():
             _as_tenant(conn, schema, ALPHA)
             conn.execute(statement)
+
+
+# The operations every backend calls. They return the JSON the backends send, so a definition,
+# schedule or execution looks the same whichever backend answers.
+
+def _call(conn, schema, tenant, statement, *params):
+    with conn.transaction():
+        _as_tenant(conn, schema, tenant)
+        return [row[0] for row in conn.execute(statement, params).fetchall()]
+
+
+def test_run_report_stores_a_downloadable_result(app):
+    conn, schema = app
+    [run] = _call(conn, schema, ALPHA, "SELECT run_report('rd', 'e1', 'csv', 'u-1')")
+    assert run['id'] == 'e1' and run['tenantId'] == ALPHA and run['reportDefinitionId'] == 'rd'
+    assert (run['status'], run['format'], run['type'], run['requestedBy']) == ('COMPLETED', 'csv', 'STOCK', 'u-1')
+    assert (run['rowCount'], run['complete'], run['error']) == (3, True, None)
+    assert run['createdAt'].endswith('Z') and run['completedAt'].endswith('Z')
+    assert _call(conn, schema, ALPHA, "SELECT get_report_execution('e1')") == [run]
+    assert _call(conn, schema, ALPHA, 'SELECT * FROM list_report_executions(10)') == [run]
+    [content] = _call(conn, schema, ALPHA, "SELECT report_content('e1')")
+    assert content.startswith('sku,locationId') and content.count('\r\n') == 4
+
+    _call(conn, schema, ALPHA, "SELECT run_report('rd', 'e2', 'json', 'u-1')")
+    [content] = _call(conn, schema, ALPHA, "SELECT report_content('e2')")
+    assert [r['sku'] for r in json.loads(content)['rows']] == ['=1+1,"x"', 'A-1', 'B-2']
+
+
+def test_report_operations_do_not_cross_tenants(app):
+    conn, schema = app
+    _call(conn, schema, ALPHA, "SELECT create_report('only-alpha', 'Aging', NULL, 'INVENTORY_AGING', '{}', 'u')")
+    _call(conn, schema, ALPHA, "SELECT run_report('only-alpha', 'e1', 'csv', 'u')")
+    _call(conn, schema, ALPHA, "SELECT schedule_report('only-alpha', 's1', '0 9 * * *', 'csv', 'INTERNAL', 'u')")
+    for statement in (
+        "SELECT run_report('only-alpha', 'e9', 'csv', 'u')", "SELECT get_report_execution('e1')", "SELECT report_content('e1')",
+        "SELECT schedule_report('only-alpha', 's9', '0 9 * * *', 'csv', 'INTERNAL', 'u')", "SELECT set_report_schedule_active('s1', false)",
+    ):
+        assert _call(conn, schema, BETA, statement) == [None], statement
+    for listing in ('list_report_executions(10)', 'list_report_schedules()'):
+        assert _call(conn, schema, BETA, f'SELECT * FROM {listing}') == []
+    assert [r['id'] for r in _call(conn, schema, BETA, 'SELECT * FROM list_reports()')] == ['rd']
+
+
+def test_create_report_returns_the_definition(app):
+    conn, schema = app
+    [report] = _call(conn, schema, ALPHA, "SELECT create_report('r2', ' Shop stock ', NULL, 'STOCK', '{\"locationId\":\"shop\"}', 'u-1')")
+    assert {k: v for k, v in report.items() if k != 'createdAt'} == {
+        'id': 'r2', 'tenantId': ALPHA, 'name': 'Shop stock', 'description': None, 'type': 'STOCK',
+        'filters': {'locationId': 'shop'}, 'createdBy': 'u-1'}
+    assert [r['id'] for r in _call(conn, schema, ALPHA, 'SELECT * FROM list_reports()')] == ['rd', 'r2']
+
+
+@pytest.mark.parametrize('statement', [
+    "SELECT create_report('x', ' ', NULL, 'STOCK', '{}', 'u')",
+    "SELECT create_report('x', NULL, NULL, 'STOCK', '{}', 'u')",
+    "SELECT create_report('x', repeat('n', 201), NULL, 'STOCK', '{}', 'u')",
+    "SELECT create_report('x', 'n', NULL, NULL, '{}', 'u')",
+    "SELECT create_report('x', 'n', NULL, repeat('T', 40), '{}', 'u')",
+    "SELECT run_report('rd', 'x', 'pdf', 'u')",
+    "SELECT schedule_report('rd', 'x', '0 9 * * *', 'xlsx', 'INTERNAL', 'u')",
+    "SELECT schedule_report('rd', 'x', '0 9 * * *', 'csv', 'EMAIL', 'u')",
+    "SELECT schedule_report('rd', 'x', NULL, 'csv', 'INTERNAL', 'u')",
+])
+def test_bad_input_is_an_invalid_parameter(app, statement):
+    conn, schema = app
+    with pytest.raises(psycopg.errors.InvalidParameterValue):
+        _call(conn, schema, ALPHA, statement)
+
+
+def test_a_report_that_is_too_long_fails_instead_of_being_cut(app):
+    conn, schema = app
+    with conn.transaction():
+        _as_tenant(conn, schema, ALPHA)
+        conn.execute(
+            "INSERT INTO stock_movements(tenant_id,id,mutation_id,variant_id,location_id,quantity_delta,reason,occurred_at,quantity_after,version_after)"
+            " SELECT %s, 'x'||n, 'x'||n, 'v1', 'shop', 1, 'move', now(), 1, 1 FROM generate_series(1, 9999) n", (ALPHA,))
+    _call(conn, schema, ALPHA, "SELECT create_report('m', 'Moves', NULL, 'MOVEMENTS', '{}', 'u')")
+    [run] = _call(conn, schema, ALPHA, "SELECT run_report('m', 'e1', 'csv', 'u')")
+    assert run['status'] == 'FAILED' and '10,000' in run['error'] and run['rowCount'] is None
+    assert _call(conn, schema, ALPHA, "SELECT report_content('e1')") == [None]
+
+
+def test_due_schedules_run_once_and_move_to_their_next_time(app):
+    conn, schema = app
+    [schedule] = _call(conn, schema, ALPHA, "SELECT schedule_report('rd', 's1', '0 9 * * *', 'json', 'INTERNAL', 'u-1')")
+    assert (schedule['active'], schedule['cronExpression'], schedule['format'], schedule['lastRunAt']) == (True, '0 9 * * *', 'json', None)
+    assert 'T09:00:00.000Z' in schedule['nextRunAt']
+    assert _call(conn, schema, ALPHA, 'SELECT * FROM run_due_reports(10)') == [], 'nothing is due yet'
+
+    past = "UPDATE report_schedules SET next_run_at = now() - interval '3 days' RETURNING id"
+    _call(conn, schema, ALPHA, past)
+    assert _call(conn, schema, BETA, 'SELECT * FROM run_due_reports(10)') == []
+    [run] = _call(conn, schema, ALPHA, 'SELECT * FROM run_due_reports(10)')
+    assert (run['scheduleId'], run['status'], run['format'], run['requestedBy']) == ('s1', 'COMPLETED', 'json', 'u-1')
+    assert _call(conn, schema, ALPHA, 'SELECT * FROM run_due_reports(10)') == [], 'missed days are not replayed'
+    [after] = _call(conn, schema, ALPHA, 'SELECT * FROM list_report_schedules()')
+    assert after['lastRunAt'] is not None and after['nextRunAt'] == schedule['nextRunAt']
+
+    [paused] = _call(conn, schema, ALPHA, "SELECT set_report_schedule_active('s1', false)")
+    assert paused['active'] is False
+    _call(conn, schema, ALPHA, past)
+    assert _call(conn, schema, ALPHA, 'SELECT * FROM run_due_reports(10)') == []
+    [resumed] = _call(conn, schema, ALPHA, "SELECT set_report_schedule_active('s1', true)")
+    assert resumed['nextRunAt'] == schedule['nextRunAt'], 'resuming never runs a time that passed while paused'
+
+
+def test_two_workers_never_run_the_same_due_schedule(app, restricted_store):  # noqa: F811
+    conn, schema = app
+    _call(conn, schema, ALPHA, "SELECT schedule_report('rd', 's1', '0 9 * * *', 'csv', 'INTERNAL', 'u')")
+    _call(conn, schema, ALPHA, "UPDATE report_schedules SET next_run_at = now() - interval '1 day' RETURNING id")
+    with psycopg.connect(restricted_store['app_dsn'], connect_timeout=5) as other:
+        with conn.transaction():
+            _as_tenant(conn, schema, ALPHA)
+            assert len(conn.execute('SELECT * FROM run_due_reports(10)').fetchall()) == 1
+            assert _call(other, schema, ALPHA, 'SELECT * FROM run_due_reports(10)') == []
+        assert _call(other, schema, ALPHA, 'SELECT * FROM run_due_reports(10)') == []

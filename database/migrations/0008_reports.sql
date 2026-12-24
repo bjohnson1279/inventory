@@ -5,8 +5,9 @@
 --
 -- What a report contains is defined here once, as functions, so that every backend returns the
 -- same rows and the same CSV bytes: check_report_definition (input rules), build_report (rows),
--- report_csv (export) and report_next_run (schedules). They run with the caller's rights, so
--- forced RLS scopes them to inventory.tenant_id like any other query.
+-- report_csv (export), report_next_run (schedules), and the operations the backends call, such as
+-- run_report. They run with the caller's rights, so forced RLS scopes them to inventory.tenant_id
+-- like any other query.
 CREATE TABLE IF NOT EXISTS report_definitions (
     tenant_id varchar(100) NOT NULL REFERENCES tenants(id),
     id varchar(100) NOT NULL,
@@ -295,6 +296,166 @@ BEGIN ATOMIC
         FROM jsonb_array_elements(p_result -> 'rows') WITH ORDINALITY AS r(body, n)
     ) lines;
 END;
+
+-- The operations below are the whole backend contract. Each takes the tenant from
+-- inventory.tenant_id, returns the JSON the backend sends, and returns NULL when the id does not
+-- exist for that tenant (HTTP 404). Invalid input raises 22023 (HTTP 400).
+CREATE FUNCTION report_time(p_at timestamptz) RETURNS text LANGUAGE sql STABLE
+RETURN to_char(p_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+
+CREATE FUNCTION report_definition_json(d report_definitions) RETURNS jsonb LANGUAGE sql STABLE
+RETURN jsonb_build_object(
+    'id', d.id, 'tenantId', d.tenant_id, 'name', d.name, 'description', d.description, 'type', d.report_type,
+    'filters', d.filters, 'createdBy', d.created_by, 'createdAt', report_time(d.created_at));
+
+CREATE FUNCTION report_schedule_json(s report_schedules) RETURNS jsonb LANGUAGE sql STABLE
+RETURN jsonb_build_object(
+    'id', s.id, 'tenantId', s.tenant_id, 'reportDefinitionId', s.report_definition_id, 'cronExpression', s.cron_expression,
+    'format', s.format, 'deliveryMethod', s.delivery_method, 'active', s.active, 'nextRunAt', report_time(s.next_run_at),
+    'lastRunAt', report_time(s.last_run_at), 'createdBy', s.created_by, 'createdAt', report_time(s.created_at));
+
+CREATE FUNCTION report_execution_json(e report_executions) RETURNS jsonb LANGUAGE sql STABLE
+RETURN jsonb_build_object(
+    'id', e.id, 'tenantId', e.tenant_id, 'reportDefinitionId', e.report_definition_id, 'scheduleId', e.schedule_id,
+    'name', e.name, 'type', e.report_type, 'filters', e.filters, 'format', e.format, 'status', e.status, 'error', e.error,
+    'rowCount', jsonb_array_length(e.result -> 'rows'), 'complete', e.result -> 'complete',
+    'requestedBy', e.requested_by, 'createdAt', report_time(e.created_at), 'completedAt', report_time(e.completed_at));
+
+CREATE FUNCTION list_reports() RETURNS SETOF jsonb LANGUAGE sql STABLE
+BEGIN ATOMIC
+    SELECT report_definition_json(d) FROM report_definitions d ORDER BY d.created_at, d.id;
+END;
+
+CREATE FUNCTION list_report_schedules() RETURNS SETOF jsonb LANGUAGE sql STABLE
+BEGIN ATOMIC
+    SELECT report_schedule_json(s) FROM report_schedules s ORDER BY s.next_run_at, s.id;
+END;
+
+CREATE FUNCTION list_report_executions(p_limit integer) RETURNS SETOF jsonb LANGUAGE sql STABLE
+BEGIN ATOMIC
+    SELECT report_execution_json(e) FROM report_executions e ORDER BY e.created_at DESC, e.id LIMIT p_limit;
+END;
+
+CREATE FUNCTION get_report_execution(p_id text) RETURNS jsonb LANGUAGE sql STABLE
+BEGIN ATOMIC
+    SELECT report_execution_json(e) FROM report_executions e WHERE e.id = p_id;
+END;
+
+-- The file itself: CSV or JSON text. NULL unless the execution completed.
+CREATE FUNCTION report_content(p_id text) RETURNS text LANGUAGE sql STABLE
+BEGIN ATOMIC
+    SELECT CASE e.format WHEN 'csv' THEN report_csv(e.result) ELSE e.result::text END
+    FROM report_executions e WHERE e.id = p_id AND e.status = 'COMPLETED';
+END;
+
+CREATE FUNCTION create_report(p_id text, p_name text, p_description text, p_type text, p_filters jsonb, p_actor text)
+RETURNS jsonb LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE d report_definitions;
+BEGIN
+    IF length(btrim(COALESCE(p_name, ''))) NOT BETWEEN 1 AND 200 THEN
+        RAISE EXCEPTION 'A report needs a name of 1 to 200 characters' USING ERRCODE = '22023';
+    END IF;
+    IF p_type IS NULL OR length(p_type) > 32 THEN
+        RAISE EXCEPTION 'Unsupported report type' USING ERRCODE = '22023';
+    END IF;
+    INSERT INTO report_definitions(tenant_id, id, name, description, report_type, filters, created_by)
+    VALUES (current_setting('inventory.tenant_id', true), p_id, btrim(p_name), p_description, p_type, p_filters, p_actor)
+    RETURNING * INTO d;
+    RETURN report_definition_json(d);
+END $$;
+
+CREATE FUNCTION check_report_format(p_format text) RETURNS void LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    IF p_format IS NULL OR p_format NOT IN ('csv', 'json') THEN
+        RAISE EXCEPTION 'Report format must be csv or json' USING ERRCODE = '22023';
+    END IF;
+END $$;
+
+CREATE FUNCTION schedule_report(p_report_id text, p_id text, p_cron text, p_format text, p_delivery text, p_actor text)
+RETURNS jsonb LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE s report_schedules;
+BEGIN
+    PERFORM check_report_format(p_format);
+    IF p_delivery IS DISTINCT FROM 'INTERNAL' THEN
+        RAISE EXCEPTION 'Report delivery must be INTERNAL' USING ERRCODE = '22023';
+    END IF;
+    INSERT INTO report_schedules(tenant_id, id, report_definition_id, cron_expression, format, delivery_method, next_run_at, created_by)
+    SELECT d.tenant_id, p_id, d.id, p_cron, p_format, p_delivery, report_next_run(p_cron, now()), p_actor
+    FROM report_definitions d WHERE d.id = p_report_id
+    RETURNING * INTO s;
+    RETURN CASE WHEN FOUND THEN report_schedule_json(s) END;
+END $$;
+
+-- Resuming a paused schedule starts from now; a time that passed while it was paused is not run.
+CREATE FUNCTION set_report_schedule_active(p_id text, p_active boolean)
+RETURNS jsonb LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE s report_schedules;
+BEGIN
+    IF p_active IS NULL THEN
+        RAISE EXCEPTION 'active must be true or false' USING ERRCODE = '22023';
+    END IF;
+    UPDATE report_schedules
+    SET active = p_active, version = version + 1,
+        next_run_at = CASE WHEN p_active AND NOT active THEN report_next_run(cron_expression, now()) ELSE next_run_at END
+    WHERE id = p_id
+    RETURNING * INTO s;
+    RETURN CASE WHEN FOUND THEN report_schedule_json(s) END;
+END $$;
+
+CREATE FUNCTION finish_report(p_id text) RETURNS jsonb LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE
+    e report_executions;
+    built jsonb;
+    problem text;
+BEGIN
+    SELECT * INTO e FROM report_executions WHERE id = p_id FOR UPDATE;
+    BEGIN
+        built := build_report(e.report_type, e.filters, now());
+        IF jsonb_array_length(built -> 'rows') > 10000 THEN
+            built := NULL;
+            problem := 'The report has more than 10,000 rows; narrow its filters';
+        END IF;
+    EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'Report execution % failed: %', p_id, SQLERRM;
+        problem := 'The report could not be built';
+    END;
+    UPDATE report_executions
+    SET status = CASE WHEN problem IS NULL THEN 'COMPLETED' ELSE 'FAILED' END,
+        result = built, error = problem, completed_at = clock_timestamp()
+    WHERE id = p_id
+    RETURNING * INTO e;
+    RETURN report_execution_json(e);
+END $$;
+
+CREATE FUNCTION run_report(p_report_id text, p_id text, p_format text, p_actor text)
+RETURNS jsonb LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+    PERFORM check_report_format(p_format);
+    INSERT INTO report_executions(tenant_id, id, report_definition_id, name, report_type, filters, format, requested_by)
+    SELECT d.tenant_id, p_id, d.id, d.name, d.report_type, d.filters, p_format, p_actor
+    FROM report_definitions d WHERE d.id = p_report_id;
+    RETURN CASE WHEN FOUND THEN finish_report(p_id) END;
+END $$;
+
+-- Runs the tenant's due schedules, once each however many times were missed. Schedules that
+-- another worker holds are skipped.
+CREATE FUNCTION run_due_reports(p_limit integer) RETURNS SETOF jsonb LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE
+    s report_schedules;
+    execution_id text;
+BEGIN
+    FOR s IN SELECT * FROM report_schedules WHERE active AND next_run_at <= now()
+             ORDER BY next_run_at, id LIMIT p_limit FOR UPDATE SKIP LOCKED LOOP
+        execution_id := gen_random_uuid()::text;
+        INSERT INTO report_executions(tenant_id, id, report_definition_id, schedule_id, scheduled_for, name, report_type, filters, format, requested_by)
+        SELECT d.tenant_id, execution_id, d.id, s.id, s.next_run_at, d.name, d.report_type, d.filters, s.format, s.created_by
+        FROM report_definitions d WHERE d.id = s.report_definition_id;
+        UPDATE report_schedules
+        SET next_run_at = report_next_run(cron_expression, now()), last_run_at = now(), version = version + 1
+        WHERE id = s.id;
+        RETURN NEXT finish_report(execution_id);
+    END LOOP;
+END $$;
 
 DO $$
 DECLARE table_name text;

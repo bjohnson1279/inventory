@@ -112,6 +112,7 @@ def test_legacy_namespace_and_rows_are_untouched(store):
     'DROP INDEX barcodes_one_primary',
     'ALTER TABLE journal_lines DISABLE TRIGGER journal_lines_balance',
     'CREATE TABLE rogue (id integer)',
+    'ALTER FUNCTION run_report(text, text, text, text) SET search_path TO public',
 ])
 def test_drift_blocks_checks_and_upgrades(store, change):
     conn, schema = install(store)
