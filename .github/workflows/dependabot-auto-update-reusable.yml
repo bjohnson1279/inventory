@@ -101,14 +101,25 @@ jobs:
           base_head = api(f"repos/{REPO}/commits/{base}")
           base_pushed_at = ((base_head.get("commit") or {}).get("committer") or {}).get("date", "")
 
-          def recently_requested_rebase(num):
+          def recently_requested(num, command):
               comments = api(f"repos/{REPO}/issues/{num}/comments?per_page=100")
               if not comments:
                   return False
               last = comments[-1]
               body = (last.get("body") or "").strip().lower()
               created_at = last.get("created_at", "")
-              return body == "@dependabot rebase" and created_at >= base_pushed_at
+              return body == command and created_at >= base_pushed_at
+
+          def has_foreign_commits(num):
+              commits = api(f"repos/{REPO}/pulls/{num}/commits?per_page=100")
+              return any((c.get("author") or {}).get("login") != "dependabot[bot]" for c in commits)
+
+          if not AUTOMATION_TOKEN:
+              # Dependabot ignores @dependabot commands posted by github-actions[bot],
+              # and pushes made with GITHUB_TOKEN don't start CI, so without the
+              # secret there is nothing this job can do that actually moves a PR.
+              print("::warning::DEPENDABOT_AUTOMATION_TOKEN is not set; behind Dependabot PRs will not be updated. "
+                    "Add a fine-grained PAT (Contents + Pull requests: read/write) as that Actions secret.")
 
           prs = [
               p for p in api(f"repos/{REPO}/pulls?state=open&base={base}&per_page=100&sort=created&direction=asc")
@@ -151,23 +162,26 @@ jobs:
               if budget <= 0:
                   rows.append((num, "queued", f"{behind_by} behind {base}; waits for the PR ahead of it"))
                   continue
-              if not AUTOMATION_TOKEN or is_dirty:
-                  if recently_requested_rebase(num):
-                      rows.append((num, "waiting", f"already requested @dependabot rebase after latest {base} commit"))
-                      budget -= 1
+              if not AUTOMATION_TOKEN:
+                  rows.append((num, "blocked", "no DEPENDABOT_AUTOMATION_TOKEN secret; can't update"))
+                  continue
+              if is_dirty:
+                  # Dependabot won't rebase a PR that has someone else's commits
+                  # (e.g. an earlier "Update branch" merge); recreate rebuilds it.
+                  command = "@dependabot recreate" if has_foreign_commits(num) else "@dependabot rebase"
+                  if recently_requested(num, command):
+                      rows.append((num, "waiting", f"already asked `{command}` after latest {base} commit"))
                       continue
                   proc = gh(
-                      ["pr", "comment", str(num), "--repo", REPO, "--body", "@dependabot rebase"],
-                      token=AUTOMATION_TOKEN or READ_TOKEN, check=False,
+                      ["pr", "comment", str(num), "--repo", REPO, "--body", command],
+                      token=AUTOMATION_TOKEN, check=False,
                   )
                   if proc.returncode == 0:
-                      reason = "merge conflict" if is_dirty else f"{behind_by} behind {base}"
-                      rows.append((num, "rebased", f"commented `@dependabot rebase` ({reason})"))
-                      budget -= 1
+                      rows.append((num, "conflict", f"commented `{command}`"))
                   else:
                       msg = proc.stderr.strip() or proc.stdout.strip()
                       rows.append((num, "error", msg[:200]))
-                      print(f"::warning::@dependabot rebase comment failed for #{num}: {msg}")
+                      print(f"::warning::`{command}` comment failed for #{num}: {msg}")
                   continue
               proc = gh(
                   ["api", "-X", "PUT", f"repos/{REPO}/pulls/{num}/update-branch",
