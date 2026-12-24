@@ -1,7 +1,7 @@
 # Canonical database contract
 
 The parent repository owns the canonical PostgreSQL DDL in `migrations/`.
-The latest contract is **0008**. The SQL files are the physical source of truth;
+The latest contract is **0009**. The SQL files are the physical source of truth;
 backend ORM models must eventually map to these tables and columns explicitly.
 
 It creates the dedicated **`inventory`** schema alongside the existing `public`
@@ -26,7 +26,7 @@ or merging would risk associating stock and money with the wrong tenant.
 | Events | JSONB objects, never JSON encoded inside strings. Tenant/stream sequence is unique. PENDING, RETRY, INFLIGHT, PUBLISHED, DEAD_LETTER states retain lease, retry-cycle, optimistic version and publication metadata. INFLIGHT requires a token/expiry; PUBLISHED requires a timestamp. |
 | Approvals | Version 0006. `approval_workflows` hold a JSONB `config` with `thresholds` and ordered `steps` (`approverRoles`, `requiredCount`, `timeoutHours`); at most one active workflow per tenant and trigger. An `approval_requests` row snapshots the steps when it opens, so later workflow edits never change an in-flight request; at most one PENDING/ESCALATED request per referenced document. `approval_decisions` are one per decider per request (separation of duties). The requester never decides their own request, and the tenant and decider always come from the verified token. |
 | Stock mutation idempotency | Version 0007. Every `stock_movements` row is one idempotency key (`mutation_id`, unique per tenant, non-blank) and records the outcome it produced (`quantity_after`, `version_after`). A retry with the same key and the same variant, location and signed delta returns that recorded outcome without moving stock again (`replayed: true`, header `Idempotent-Replayed: true`); the same key with a different request is a 422. Backends take the key from the `Idempotency-Key` header or `mutationId` in the body (400 if missing or they differ) and serialize same-key requests with a transaction advisory lock. Rows written before 0007 keep NULL outcome columns. |
-| Reports | Version 0008. `report_definitions` hold a type and filters, `report_schedules` run daily or weekly in UTC, and `report_executions` snapshot the request and store its result, so a download never depends on a file outside the database. Finished executions are immutable and a schedule runs each due run once. Report contents are defined once, in SQL: `build_report(type, filters, now)` returns `{reportType, filters, generatedAt, columns, rows, complete}` and `report_csv(result)` the export, so every backend returns identical figures and bytes. The operations are SQL functions too (`create_report`, `run_report`, `schedule_report`, `set_report_schedule_active`, `run_due_reports`, `report_content` and the `list_`/`get_` readers), so a backend only binds the tenant, calls one inside that transaction and must not recompute anything. A reader or operation returns null for an id the tenant does not own (HTTP 404). SQLSTATE 22023 carries a message for the caller (HTTP 400). More than 10,000 rows is a failed execution, never a truncated one. A value that cannot be established, such as stock with missing cost layers, is null with `complete: false`. |
+| Reports | Versions 0008 and 0009. `report_definitions` hold a type and filters, `report_schedules` run daily or weekly in UTC, and `report_executions` snapshot the request and store its result, so a download never depends on a file outside the database. Finished executions are immutable and a schedule runs each due run once. Report contents are defined once, in SQL: `build_report(type, filters, now)` returns `{reportType, filters, generatedAt, columns, rows, complete}` and `report_csv(result)` the export, so every backend returns identical figures and bytes. Rows sort text by bytes (`COLLATE "C"`), whatever the database's locale. The operations are SQL functions too (`create_report`, `run_report`, `schedule_report`, `set_report_schedule_active`, `run_due_reports`, `report_content` and the `list_`/`get_` readers), so a backend only binds the tenant, calls one inside that transaction and must not recompute anything. A reader or operation returns null for an id the tenant does not own (HTTP 404). SQLSTATE 22023 carries a message for the caller (HTTP 400). More than 10,000 rows is a failed execution, never a truncated one. A value that cannot be established, such as stock with missing cost layers, is null with `complete: false`. |
 | Time | `timestamptz` for instants; `date` for accounting dates. Display timezone is a client concern. |
 
 These storage rules complement domain logic. Stock movement reconciliation,
@@ -75,7 +75,7 @@ in an environment must target the same agreed namespace.
 
 ## Migration authoring and recovery
 
-1. Never edit an applied migration. Add the next contiguous `0009_name.sql` file.
+1. Never edit an applied migration. Add the next contiguous `0010_name.sql` file.
    Keep identifiers unqualified so the runner can install/check isolated schemas.
    Do not reference or mutate `public`/legacy tables in foundation DDL.
 2. Keep changes transactional: no `CONCURRENTLY`, explicit transaction control,

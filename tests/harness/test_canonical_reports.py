@@ -1,4 +1,4 @@
-"""Reports on PostgreSQL 16 under a NOBYPASSRLS runtime role (migration 0008).
+"""Reports on PostgreSQL 16 under a NOBYPASSRLS runtime role (migrations 0008 and 0009).
 
 The report contents live in the schema (`build_report`, `report_csv`, `report_next_run`), so they
 are proven here once instead of once per backend: figures, tenant isolation, input rules, export
@@ -102,6 +102,40 @@ def test_report_figures(app):
         assert _pick(_build(conn, 'INCOME_STATEMENT', {'fromDate': '2026-12-01'}), 'accountCode', 'amountCents') == [('4000', 500), ('5000', 200)]
         sheet = _pick(_build(conn, 'BALANCE_SHEET'), 'accountName', 'accountCategory', 'amountCents')
         assert sheet == [('Cash', 'ASSET', 1200), ('Capital', 'EQUITY', 900), ('Current earnings', 'EQUITY', 300)]
+
+
+def test_row_order_does_not_depend_on_the_database_locale(app):
+    """Text sorts by bytes. A linguistic collation puts a-9 before B-2, and C puts it after."""
+    conn, schema = app
+    with conn.transaction():
+        _as_tenant(conn, schema, ALPHA)
+        conn.execute("INSERT INTO locations(tenant_id,id,name) VALUES (%s,'Zone','Back')", (ALPHA,))
+        conn.execute("INSERT INTO variants(tenant_id,id,product_id,sku,name,currency) VALUES (%s,'v4','p','a-9','n','USD')", (ALPHA,))
+        for variant, location in (('v4', 'shop'), ('v1', 'Zone')):
+            conn.execute("INSERT INTO stock(tenant_id,variant_id,location_id,quantity) VALUES (%s,%s,%s,0)", (ALPHA, variant, location))
+        for kind in ('STOCK', 'INVENTORY_VALUATION', 'INVENTORY_AGING'):
+            assert _pick(_build(conn, kind), 'sku', 'locationId') == [
+                ('=1+1,"x"', 'shop'), ('A-1', 'Zone'), ('A-1', 'shop'), ('B-2', 'shop'), ('a-9', 'shop')], kind
+
+        for key in ('n', 'M'):
+            conn.execute(
+                "INSERT INTO stock_movements(tenant_id,id,mutation_id,variant_id,location_id,quantity_delta,reason,occurred_at,quantity_after,version_after)"
+                " VALUES (%s,%s,%s,'v1','shop',1,'move',%s,1,1)", (ALPHA, key, key, NOW - timedelta(days=1)))
+        assert _pick(_build(conn, 'MOVEMENTS'), 'movementId') == [('m1',), ('M',), ('m2',), ('n',)]
+
+        conn.execute(
+            "INSERT INTO journals(tenant_id,id,number,entry_date,description,accounting_method,currency,actor_id,kind)"
+            " VALUES (%s,'j4',4,'2026-12-12','x','ACCRUAL','USD','u','MANUAL')", (ALPHA,))
+        for index, (code, category, side) in enumerate((
+                ('a1', 'ASSET', 'DEBIT'), ('B1', 'ASSET', 'CREDIT'), ('a2', 'EXPENSE', 'DEBIT'), ('B2', 'EXPENSE', 'CREDIT'))):
+            conn.execute(
+                'INSERT INTO journal_lines(tenant_id,id,journal_id,account_code,account_name,account_category,side,amount_cents)'
+                " VALUES (%s,%s,'j4',%s,'n',%s,%s,5)", (ALPHA, f'j4-{index}', code, category, side))
+        conn.execute("UPDATE journals SET status='POSTED' WHERE id='j4'")
+        for kind, tail in (('TRIAL_BALANCE', ['5000', 'B1', 'B2', 'a1', 'a2']), ('INCOME_STATEMENT', ['4000', '5000', 'B2', 'a2']),
+                           ('BALANCE_SHEET', ['1000', 'B1', 'a1', '3000', None])):
+            codes = [row['accountCode'] for row in _build(conn, kind)['rows']]
+            assert codes[-len(tail):] == tail, kind
 
 
 def test_reports_only_contain_the_current_tenant(app):
