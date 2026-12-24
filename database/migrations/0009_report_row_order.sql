@@ -1,5 +1,5 @@
 -- Report rows sorted text by the database's own collation, so one server exported different bytes
--- than another for the same data, and a report over the row limit could be cut differently.
+-- than another for the same data.
 -- build_report is 0008's, with every text sort key pinned to byte order. Nothing else changes, and
 -- finished executions keep the result they stored.
 CREATE OR REPLACE FUNCTION build_report(p_type text, p_filters jsonb, p_now timestamptz) RETURNS jsonb LANGUAGE sql STABLE
