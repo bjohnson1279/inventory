@@ -112,6 +112,8 @@ def snapshot(conn, schema: str) -> dict:
 def normalize_schema(definition: str, schema: str) -> str:
     # Schema qualification is an identifier, not text inside SQL literals such
     # as 'inventory.tenant_id'. Preserve those when comparing different schemas.
+    # The exception is a function's own search_path, which PostgreSQL prints as literals.
+    definition = re.sub(r"(?m)^( SET search_path TO )'" + re.escape(schema) + r"'(?=,|$)", r"\1'@schema'", definition)
     pieces = re.split(r"('(?:''|[^'])*')", definition)
     pattern = r'(?<![a-zA-Z0-9_])(?:' + re.escape(schema) + r'|"' + re.escape(schema) + r'")\.'
     for index in range(0, len(pieces), 2):
