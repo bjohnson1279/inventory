@@ -52,4 +52,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         # GITHUB_TOKEN-created PRs do not trigger pull_request workflows.
-        run: gh workflow run conformance.yml --ref codex/sync-submodule-pointers
+        run: |
+          gh workflow run conformance.yml --ref codex/sync-submodule-pointers
+          gh workflow run canonical-schema.yml --ref codex/sync-submodule-pointers

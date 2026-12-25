@@ -10,7 +10,7 @@ from pathlib import Path
 
 RULESET_NAME = 'Inventory CI enforcement'
 CHECKS = {
-    'inventory': ['Conformance Tests', 'Lint Schemas', 'Conformance harness self-tests', 'Database contracts']
+    'inventory': ['Conformance Tests', 'Lint Schemas', 'Conformance harness self-tests', 'Database contracts', 'schema']
         + [f'{kind} ({backend})' for kind in ('Syntax Check', 'Unit Tests')
            for backend in ('gql-ddd-inventory', 'js-ddd-inventory', 'php-ddd-inventory', 'python-ddd-inventory')],
     'gql-ddd-inventory': ['build-and-test'],
