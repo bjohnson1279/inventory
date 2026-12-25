@@ -1,0 +1,32 @@
+name: AWS CDK Serverless Stack Tests
+
+on:
+  pull_request:
+    paths:
+      - "infra/cdk/**"
+      - ".github/workflows/cdk-test.yml"
+  push:
+    branches: [main]
+    paths:
+      - "infra/cdk/**"
+      - ".github/workflows/cdk-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  cdk-synth-and-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/cdk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: infra/cdk/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
