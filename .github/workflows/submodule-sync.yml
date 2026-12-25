@@ -64,3 +64,11 @@ jobs:
           echo "::warning::DEPENDABOT_AUTOMATION_TOKEN is not set as an Actions secret, so this pull request's workflows wait for manual approval."
           gh workflow run conformance.yml --ref codex/sync-submodule-pointers
           gh workflow run canonical-schema.yml --ref codex/sync-submodule-pointers
+      - name: Queue the merge for when required checks pass
+        # Only on creation, so turning auto-merge off on a PR holds it.
+        if: steps.proposal.outputs.pull-request-operation == 'created'
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_AUTOMATION_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.proposal.outputs.pull-request-number }}
+        run: gh pr merge "$PR_NUMBER" --squash --auto
