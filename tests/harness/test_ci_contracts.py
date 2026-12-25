@@ -88,6 +88,8 @@ def test_submodule_updates_use_pull_requests_and_explicitly_start_ci():
     assert 'create-pull-request@' in text and 'git push origin main' not in text
     assert 'gh workflow run conformance.yml' in text
     assert 'workflow_dispatch' in workflow('.github/workflows/conformance.yml')['on']
+    assert 'gh workflow run canonical-schema.yml' in text
+    assert 'workflow_dispatch' in workflow('.github/workflows/canonical-schema.yml')['on']
 
 
 def test_pull_request_workflows_fetch_submodules_with_retry():

@@ -1,10 +1,13 @@
 name: Canonical PostgreSQL schema
 
+# `schema` is a required check on main, so it runs on every PR. A path filter would leave the
+# other PRs waiting for a check that never starts.
 on:
+  workflow_dispatch:
   push:
-    paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'scripts/bootstrap_canonical_runtime.py', 'docker-compose.canonical.yml', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml']
+    branches: [ "main" ]
   pull_request:
-    paths: ['database/**', 'scripts/canonical_schema.py', 'scripts/import_canonical_data.py', 'scripts/bootstrap_canonical_runtime.py', 'docker-compose.canonical.yml', 'tests/harness/test_canonical*.py', '.github/workflows/canonical-schema.yml', 'python-ddd-inventory', 'js-ddd-inventory', 'gql-ddd-inventory', 'php-ddd-inventory']
+    branches: [ "main" ]
 
 permissions:
   contents: read
