@@ -92,6 +92,24 @@ def test_submodule_updates_use_pull_requests_and_explicitly_start_ci():
     assert 'workflow_dispatch' in workflow('.github/workflows/canonical-schema.yml')['on']
 
 
+def test_submodule_updates_push_with_a_token_that_starts_ci_without_approval():
+    """Runs started by github-actions[bot] on a PR wait for manual approval, so the
+    PR is pushed with the automation token and only falls back to GITHUB_TOKEN."""
+    job = workflow('.github/workflows/submodule-sync.yml')['jobs']['sync-submodules']
+    proposal = next(step for step in job['steps'] if step.get('id') == 'proposal')
+    assert proposal['with']['token'] == '${{ secrets.DEPENDABOT_AUTOMATION_TOKEN || github.token }}'
+    # Dispatching as well as pushing with the token would run the same checks twice.
+    dispatch = next(step for step in job['steps'] if 'gh workflow run' in step.get('run', ''))
+    assert "env.HAS_AUTOMATION_TOKEN != 'true'" in dispatch['if']
+
+
+def test_submodule_updates_queue_the_merge_behind_required_checks():
+    steps = workflow('.github/workflows/submodule-sync.yml')['jobs']['sync-submodules']['steps']
+    merge = next(step for step in steps if 'gh pr merge' in step.get('run', ''))
+    assert '--auto' in merge['run'] and '--admin' not in merge['run'] and '||' not in merge['run']
+    assert merge['if'] == "steps.proposal.outputs.pull-request-operation == 'created'"
+
+
 def test_pull_request_workflows_fetch_submodules_with_retry():
     """actions/checkout fetches submodules once with no retry; one slow GitHub
     answer then fails the whole run. PR workflows use the retrying action."""

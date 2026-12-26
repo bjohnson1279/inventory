@@ -22,6 +22,8 @@ jobs:
     name: Propose verified submodule pointer updates
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      HAS_AUTOMATION_TOKEN: ${{ secrets.DEPENDABOT_AUTOMATION_TOKEN != '' }}
     steps:
       - name: Checkout Monorepo
         uses: actions/checkout@v7
@@ -34,6 +36,10 @@ jobs:
         id: proposal
         uses: peter-evans/create-pull-request@v8
         with:
+          # GitHub holds pull_request runs caused by github-actions[bot] until
+          # someone approves them. Pushing with the owner's fine-grained PAT
+          # (Contents + Pull requests: read/write) starts them right away.
+          token: ${{ secrets.DEPENDABOT_AUTOMATION_TOKEN || github.token }}
           branch: codex/sync-submodule-pointers
           base: main
           title: 'chore(submodules): propose remote default-branch pointers'
@@ -46,12 +52,23 @@ jobs:
             python-ddd-inventory
             react-ddd-inventory-client
             inventory-python-sidecar
-      - name: Start required checks for the bot-created pull request
-        if: steps.proposal.outputs.pull-request-operation == 'created' || steps.proposal.outputs.pull-request-operation == 'updated'
+      - name: Start checks by hand when there is no automation token
+        if: >-
+          env.HAS_AUTOMATION_TOKEN != 'true' &&
+          (steps.proposal.outputs.pull-request-operation == 'created' ||
+           steps.proposal.outputs.pull-request-operation == 'updated')
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        # GITHUB_TOKEN-created PRs do not trigger pull_request workflows.
         run: |
+          echo "::warning::DEPENDABOT_AUTOMATION_TOKEN is not set as an Actions secret, so this pull request's workflows wait for manual approval."
           gh workflow run conformance.yml --ref codex/sync-submodule-pointers
           gh workflow run canonical-schema.yml --ref codex/sync-submodule-pointers
+      - name: Queue the merge for when required checks pass
+        # Only on creation, so turning auto-merge off on a PR holds it.
+        if: steps.proposal.outputs.pull-request-operation == 'created'
+        env:
+          GH_TOKEN: ${{ secrets.DEPENDABOT_AUTOMATION_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.proposal.outputs.pull-request-number }}
+        run: gh pr merge "$PR_NUMBER" --squash --auto
