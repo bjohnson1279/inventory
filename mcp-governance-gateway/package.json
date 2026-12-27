@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "description": "MCP Governance Gateway and Automated Evaluation Harness for bjohnson1279/inventory",
   "bin": {
     "mcp-governance-gateway": "./dist/transports/stdio.js"

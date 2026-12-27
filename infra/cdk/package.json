@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "AWS CDK (TypeScript) stack deploying Node and Python Inventory DDD backends as AWS Lambda Container Images",
   "private": true,
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "bin": {
     "inventory-serverless-cdk": "bin/inventory-serverless.js"
   },
