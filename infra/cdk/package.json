@@ -15,7 +15,7 @@
     "cdk": "cdk"
   },
   "dependencies": {
-    "aws-cdk-lib": "^2.170.0",
+    "aws-cdk-lib": "^2.280.1",
     "constructs": "^10.4.2"
   },
   "devDependencies": {
