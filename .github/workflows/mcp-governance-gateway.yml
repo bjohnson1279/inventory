@@ -9,11 +9,9 @@ on:
     paths:
       - 'mcp-governance-gateway/**'
       - '.github/workflows/mcp-governance-gateway.yml'
+  # No paths filter: "Gateway checks" is a required check and must report on every PR.
   pull_request:
     branches: [ "main" ]
-    paths:
-      - 'mcp-governance-gateway/**'
-      - '.github/workflows/mcp-governance-gateway.yml'
 
 permissions:
   contents: read
@@ -23,8 +21,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect relevant changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      relevant: ${{ steps.diff.outputs.relevant }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          # On a pull request HEAD is the merge commit, so HEAD^1 is the base branch.
+          if [ "$EVENT_NAME" = "pull_request" ] && git diff --quiet HEAD^1 HEAD -- mcp-governance-gateway .github/workflows/mcp-governance-gateway.yml; then
+            echo "relevant=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+          fi
+
   gateway-unit-and-evals:
     name: Gateway Typecheck, Unit Tests & Eval Harness
+    needs: [changes]
+    if: needs.changes.outputs.relevant == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -108,3 +129,25 @@ jobs:
             -w /workspace \
             inventory-mcp-sandbox:ci \
             bash -euo pipefail -c "test \"\$(id -u)\" -eq 10001 && python3 scripts/lint_schema_drift.py"
+
+  # Required check. It always reports, because a skipped or missing job must not
+  # let a failure through or block an unrelated PR.
+  gateway-checks:
+    name: Gateway checks
+    needs: [changes, gateway-unit-and-evals, docker-sandbox-smoke]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RELEVANT: ${{ needs.changes.outputs.relevant }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "relevant=$RELEVANT results=$RESULTS"
+          if [ "$RELEVANT" = "false" ]; then
+            echo "No relevant changes in this PR."
+            exit 0
+          fi
+          for result in $RESULTS; do
+            [ "$result" = "success" ] || exit 1
+          done
