@@ -71,6 +71,48 @@ updates:
           - "minor"
           - "patch"
 
+  - package-ecosystem: "npm"
+    directory: "/infra/cdk"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "America/Denver"
+    cooldown:
+      default-days: 5
+      semver-patch-days: 3
+      semver-minor-days: 7
+      semver-major-days: 14
+    open-pull-requests-limit: 5
+    labels:
+      - "dependencies"
+      - "npm"
+    ignore:
+      # ts-jest 29 supports TypeScript up to 6.x. Drop this once a ts-jest
+      # release lists TypeScript 7 in its peer range.
+      - dependency-name: "typescript"
+        versions: [">=7"]
+    groups:
+      # aws-cdk-lib bundles its own minimatch, so its advisories clear only
+      # when CDK itself is updated.
+      aws-cdk:
+        applies-to: version-updates
+        patterns:
+          - "aws-cdk"
+          - "aws-cdk-lib"
+          - "constructs"
+        update-types:
+          - "minor"
+          - "patch"
+      development-dependencies:
+        applies-to: version-updates
+        dependency-type: "development"
+        exclude-patterns:
+          - "aws-cdk"
+        update-types:
+          - "minor"
+          - "patch"
+
   - package-ecosystem: "pip"
     directory: "/database"
     schedule:
