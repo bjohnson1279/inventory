@@ -110,11 +110,17 @@ jobs:
           MODIFIED_FILES=$(git diff --name-only --diff-filter=d origin/${{ github.base_ref }}...HEAD)
 
           # Node.js audit
-          if echo "$MODIFIED_FILES" | grep -E '(package\.json|package-lock\.json)'; then
-            if [ -f "package-lock.json" ]; then
-              echo "Running npm audit..."
-              npm audit --audit-level=high
+          # Audit every lockfile whose folder the PR touches, not only the repo root.
+          AUDIT_FAILED=0
+          while IFS= read -r dir; do
+            if [ -f "$dir/package-lock.json" ]; then
+              echo "Running npm audit in $dir..."
+              (cd "$dir" && npm audit --audit-level=high) || AUDIT_FAILED=1
             fi
+          done < <(echo "$MODIFIED_FILES" | grep -E '(^|/)package(-lock)?\.json$' | xargs -r -d '\n' -n1 dirname | sort -u)
+          if [ "$AUDIT_FAILED" -ne 0 ]; then
+            echo "❌ ERROR: npm audit found high or critical advisories, or could not run."
+            exit 1
           fi
 
           # Ruby bundler-audit
