@@ -71,7 +71,7 @@ git submodule update --init --recursive
 
 ### 2. Boot Full Multi-Backend Stack via Docker Compose
 
-First copy `.env.example` to `.env` and set `JWT_SECRET` to your own random value. The stack does not start without it; the comment in the file shows how to make one.
+First copy `.env.example` to `.env` and set `JWT_SECRET`, `ENCRYPTION_KEY` and `TENANT_ENCRYPTION_KEY` to your own random values. The stack does not start without them; the comments in the file show how to make one.
 
 To build and start all 8 containers simultaneously (4 Backends, React Frontend, Python Sidecar, PostgreSQL, and Redis):
 
