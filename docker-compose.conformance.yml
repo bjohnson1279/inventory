@@ -79,6 +79,8 @@ services:
       - RATE_LIMIT_MAX=10000
       - AUTH_RATE_LIMIT_MAX=10000
       - SETUP_RATE_LIMIT_MAX=10000
+      # The suite creates one organization per scenario; the backend allows only one by default
+      - ALLOW_MULTIPLE_ORGANIZATIONS=true
     command: sh -c "npx prisma db push && node dist/index.js"
     depends_on:
       postgres:
