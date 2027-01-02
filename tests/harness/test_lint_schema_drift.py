@@ -61,34 +61,34 @@ def test_rest_backend_differences_are_limited_to_expected_operations():
     webhook = "/api/webhooks/subscriptions"
     php_webhook = "/api/webhook-subscriptions"
     notification = "/api/notifications/{id}/read"
-    express = {"paths": {webhook: {"get": {}, "post": {}}, notification: {"patch": {}}}}
+    fastify = {"paths": {webhook: {"get": {}, "post": {}}, notification: {"patch": {}}}}
     php = {"paths": {php_webhook: {"get": {}, "post": {}}, notification: {"post": {}}}}
     options = {
         "php_path_aliases": {php_webhook: webhook},
-        "express_only": frozenset({("patch", notification)}),
+        "fastify_only": frozenset({("patch", notification)}),
         "php_only": frozenset({("post", notification)}),
     }
-    assert lsd.check_openapi_equivalence(express, php, **options) == 0
+    assert lsd.check_openapi_equivalence(fastify, php, **options) == 0
 
     php["paths"][notification]["delete"] = {}
-    assert lsd.check_openapi_equivalence(express, php, **options) == 1
+    assert lsd.check_openapi_equivalence(fastify, php, **options) == 1
     del php["paths"][notification]["delete"]
 
     del php["paths"][php_webhook]["post"]
-    assert lsd.check_openapi_equivalence(express, php, **options) == 1
+    assert lsd.check_openapi_equivalence(fastify, php, **options) == 1
     php["paths"][php_webhook]["post"] = {}
 
     php["paths"][webhook] = php["paths"].pop(php_webhook)
-    assert lsd.check_openapi_equivalence(express, php, **options) == 1
+    assert lsd.check_openapi_equivalence(fastify, php, **options) == 1
 
 
 def test_extra_component_does_not_hide_drift_in_shared_schemas():
-    express = {"components": {"schemas": {
+    fastify = {"components": {"schemas": {
         "Shared": {"properties": {"before": {"type": "string"}}},
-        "ExpressOnly": {"type": "object"},
+        "FastifyOnly": {"type": "object"},
     }}}
     php = {"components": {"schemas": {"Shared": {"properties": {"after": {"type": "string"}}}}}}
-    assert lsd.check_openapi_equivalence(express, php) == 1
+    assert lsd.check_openapi_equivalence(fastify, php) == 1
 
 
 def test_extract_python_fastapi_routes_and_live_parity(tmp_path):
@@ -112,8 +112,8 @@ def test_extract_python_fastapi_routes_and_live_parity(tmp_path):
     assert lsd.check_python_route_parity(str(tmp_path), required_routes={("post", "/nonexistent")}) == 1
 
 
-def test_extract_express_and_php_mounted_routes_and_live_parity(tmp_path):
-    # Synthetic Express/Fastify plugin + index.ts
+def test_extract_fastify_and_php_mounted_routes_and_live_parity(tmp_path):
+    # Synthetic Fastify plugin + index.ts
     routes_dir = tmp_path / "routes"
     routes_dir.mkdir()
     (routes_dir / "items.ts").write_text(
@@ -126,9 +126,9 @@ def test_extract_express_and_php_mounted_routes_and_live_parity(tmp_path):
         "app.register(itemsRoutes, { prefix: '/api/items' });\n",
         encoding="utf-8",
     )
-    assert ("get", "/items/{param}") in lsd.extract_express_routes(str(index_ts))
-    assert lsd.check_express_route_parity(str(index_ts), required_routes={("get", "/items/{param}")}) == 0
-    assert lsd.check_express_route_parity(str(index_ts), required_routes={("post", "/missing")}) == 1
+    assert ("get", "/items/{param}") in lsd.extract_fastify_routes(str(index_ts))
+    assert lsd.check_fastify_route_parity(str(index_ts), required_routes={("get", "/items/{param}")}) == 0
+    assert lsd.check_fastify_route_parity(str(index_ts), required_routes={("post", "/missing")}) == 1
 
     # Synthetic PHP front controller
     index_php = tmp_path / "index.php"
@@ -145,7 +145,7 @@ def test_extract_express_and_php_mounted_routes_and_live_parity(tmp_path):
     assert lsd.check_php_route_parity(str(index_php), required_routes={("delete", "/missing")}) == 1
 
     # Live checks against js-ddd-inventory and php-ddd-inventory
-    assert lsd.check_express_route_parity(str(ROOT / "js-ddd-inventory/src/index.ts")) == 0
+    assert lsd.check_fastify_route_parity(str(ROOT / "js-ddd-inventory/src/index.ts")) == 0
     assert lsd.check_php_route_parity(str(ROOT / "php-ddd-inventory/public/index.php")) == 0
 
 

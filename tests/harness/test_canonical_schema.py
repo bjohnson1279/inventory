@@ -372,7 +372,7 @@ def test_docker_compose_canonical_profile_wires_all_four_backends():
     raw = compose_path.read_text(encoding='utf-8')
     assert 'canonical-migrator:' in raw
     assert 'scripts.bootstrap_canonical_runtime' in raw
-    for svc in ('gql-backend:', 'express-backend:', 'php-backend:', 'python-backend:'):
+    for svc in ('gql-backend:', 'fastify-backend:', 'php-backend:', 'python-backend:'):
         assert svc in raw
     assert raw.count('- STORAGE_MODE=canonical') == 4
     assert raw.count('CANONICAL_RUNTIME_USER') >= 5

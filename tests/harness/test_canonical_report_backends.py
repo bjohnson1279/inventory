@@ -27,7 +27,7 @@ from tests.harness.test_canonical_approvals import (  # noqa: F401
     restricted_store,
 )
 from tests.harness.test_canonical_shared_storage import (
-    EXPRESS_REPO,
+    FASTIFY_REPO,
     GQL_REPO,
     PHP_REPO,
     PYTHON_REPO,
@@ -132,7 +132,7 @@ NODE_LOOP = NODE_STEP_LOOP.replace(
     'const made = res.body?.report ?? res.body?.execution ?? res.body?.schedule; if (made?.id) ids[step.key] = made.id;',
 )
 
-EXPRESS_DRIVER = r"""
+FASTIFY_DRIVER = r"""
 import fastify from 'fastify';
 import { authMiddleware } from './src/infrastructure/http/middleware/auth';
 import reportRoutes from './src/infrastructure/http/routes/report.routes';
@@ -341,7 +341,7 @@ def _drive_python(store: dict, steps: list[dict], prior: dict) -> dict:
 
 DRIVERS = {
     'php': _drive_php, 'python': _drive_python,
-    'express': _drive_node(EXPRESS_REPO, EXPRESS_DRIVER), 'gql': _drive_node(GQL_REPO, GQL_DRIVER),
+    'fastify': _drive_node(FASTIFY_REPO, FASTIFY_DRIVER), 'gql': _drive_node(GQL_REPO, GQL_DRIVER),
 }
 
 

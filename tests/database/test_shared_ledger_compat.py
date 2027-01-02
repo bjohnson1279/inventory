@@ -60,18 +60,18 @@ def test_historical_cash_journals_and_amounts_are_preserved(database):
     assert database.execute('SELECT lines FROM journal_entries').fetchone()[0][0]['amount'] == 1250
 
 
-def test_new_php_writes_are_readable_by_express(database):
+def test_new_php_writes_are_readable_by_fastify(database):
     migrate(database)
     legacy_entry(database)
     assert database.execute('SELECT accounting_method FROM journal_entries').fetchone()[0] == 'cash'
     assert database.execute('SELECT count(*) FROM journal_lines WHERE journal_entry_id=%s', ('php-entry',)).fetchone()[0] == 2
 
 
-def test_new_express_writes_are_readable_by_php(database):
+def test_new_fastify_writes_are_readable_by_php(database):
     migrate(database)
-    database.execute("INSERT INTO journal_entries(id,tenant_id,entry_date,description,accounting_method) VALUES ('express-entry','tenant-2',CURRENT_DATE,'Express journal','accrual')")
-    database.execute("INSERT INTO journal_lines(id,journal_entry_id,account_code,account_name,account_category,debit_or_credit,amount_cents) VALUES ('debit','express-entry','1000','Cash','asset','debit',2400),('credit','express-entry','3000','Equity','equity','credit',2400)")
-    method, lines = database.execute('SELECT method,lines FROM journal_entries WHERE id=%s', ('express-entry',)).fetchone()
+    database.execute("INSERT INTO journal_entries(id,tenant_id,entry_date,description,accounting_method) VALUES ('fastify-entry','tenant-2',CURRENT_DATE,'Fastify journal','accrual')")
+    database.execute("INSERT INTO journal_lines(id,journal_entry_id,account_code,account_name,account_category,debit_or_credit,amount_cents) VALUES ('debit','fastify-entry','1000','Cash','asset','debit',2400),('credit','fastify-entry','3000','Equity','equity','credit',2400)")
+    method, lines = database.execute('SELECT method,lines FROM journal_entries WHERE id=%s', ('fastify-entry',)).fetchone()
     assert method == 'accrual'
     assert sorted((l['account'],l['amount'],l['type']) for l in lines) == [('1000',2400,'debit'),('3000',2400,'credit')]
 

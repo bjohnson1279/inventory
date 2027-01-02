@@ -104,7 +104,7 @@ def test_report_validation_fails_closed(tmp_path, fault):
 def test_report_accepts_complete_attributed_results(tmp_path):
     path = tmp_path/'report.json'
     path.write_text(json.dumps(report()))
-    assert set(runner.parse_and_print_report(path, suite='smoke')) == {'gql','express','php','python'}
+    assert set(runner.parse_and_print_report(path, suite='smoke')) == {'gql','fastify','php','python'}
 
 def test_full_report_cannot_be_replaced_by_filtered_smoke_success(tmp_path):
     path = tmp_path/'report.json'
@@ -223,7 +223,7 @@ def test_actual_fixtures_and_runner_pass_all_four_smoke_protocols(protocol_serve
     assert result.returncode == 0, result.stdout+result.stderr
     value = json.loads((tmp_path/'conformance-report.json').read_text())
     assert len(value['tests']) == 12 and all(t['outcome']=='passed' for t in value['tests'])
-    assert {t['metadata']['backend'] for t in value['tests']} == {'gql','express','php','python'}
+    assert {t['metadata']['backend'] for t in value['tests']} == {'gql','fastify','php','python'}
 
 def test_business_scenarios_fail_against_smoke_only_protocols(protocol_servers, tmp_path):
     result = invoke_runner(tmp_path, 'full')

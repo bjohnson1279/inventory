@@ -42,7 +42,7 @@ All three applications implement an inventory domain with these shared themes:
 
 ### 2. js-ddd-inventory
 
-- Stack: TypeScript, Express.js REST API, Prisma, webapp frontend
+- Stack: TypeScript, Fastify REST API, Prisma, webapp frontend
 - Key folders:
   - `src/` separated into `application/`, `domain/`, `infrastructure/`
   - `webapp/` frontend app and UI

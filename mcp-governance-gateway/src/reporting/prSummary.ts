@@ -23,7 +23,7 @@ function detectBoundedContexts(targetFiles: string[]): string[] {
   for (const file of targetFiles) {
     const normalized = file.replace(/\\/g, '/');
     if (normalized.startsWith('gql-ddd-inventory/')) contexts.add('gql-ddd-inventory (GraphQL TS)');
-    else if (normalized.startsWith('js-ddd-inventory/')) contexts.add('js-ddd-inventory (Express TS)');
+    else if (normalized.startsWith('js-ddd-inventory/')) contexts.add('js-ddd-inventory (Fastify TS)');
     else if (normalized.startsWith('php-ddd-inventory/')) contexts.add('php-ddd-inventory (PHP 8.1)');
     else if (normalized.startsWith('python-ddd-inventory/')) contexts.add('python-ddd-inventory (Python FastAPI)');
     else if (normalized.startsWith('react-ddd-inventory-client/')) contexts.add('react-ddd-inventory-client (React/Vite)');

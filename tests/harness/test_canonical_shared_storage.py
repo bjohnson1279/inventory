@@ -2,11 +2,11 @@
 
 Initializes a fresh canonical schema via ``scripts.canonical_schema``, creates a
 non-superuser ``NOBYPASSRLS`` runtime role, and proves that all four backends
-(Python, Express, GraphQL, PHP) interoperate on the exact same ``inventory``
+(Python, Fastify, GraphQL, PHP) interoperate on the exact same ``inventory``
 tables under forced PostgreSQL Row-Level Security:
 
 1. Python creates tenants/location/product/variant/barcode and receives +50 (v1).
-2. Express reads v1, dispatches -12.5 -> 37.5 (v2), replays idempotently, and
+2. Fastify reads v1, dispatches -12.5 -> 37.5 (v2), replays idempotently, and
    verifies cross-tenant isolation.
 3. GraphQL reads v2, rejects stale expectedVersion=1, receives +7.5 -> 45.0 (v3),
    and verifies cross-tenant isolation.
@@ -33,7 +33,7 @@ from scripts.canonical_schema import run
 
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON_REPO = ROOT / 'python-ddd-inventory'
-EXPRESS_REPO = ROOT / 'js-ddd-inventory'
+FASTIFY_REPO = ROOT / 'js-ddd-inventory'
 GQL_REPO = ROOT / 'gql-ddd-inventory'
 PHP_REPO = ROOT / 'php-ddd-inventory'
 
@@ -185,8 +185,8 @@ async def test_slice1_cross_backend_shared_storage_under_forced_rls():
         finally:
             await engine.dispose()
 
-        # 3. Backend 2: Express — read v1, dispatch -12.5 -> 37.5 (v2), replay idempotently, verify RLS
-        express_script = r"""
+        # 3. Backend 2: Fastify — read v1, dispatch -12.5 -> 37.5 (v2), replay idempotently, verify RLS
+        fastify_script = r"""
 import { Pool } from 'pg';
 import { CanonicalCatalogStockRepository } from './src/infrastructure/canonical/CanonicalCatalogStockRepository';
 (async () => {
@@ -196,11 +196,11 @@ import { CanonicalCatalogStockRepository } from './src/infrastructure/canonical/
     const before = await repo.getStockBySku('tenant-alpha', 'SKU-SHARED-1', 'loc-main');
     const after = await repo.dispatchStock({
       tenantId: 'tenant-alpha', variantId: 'var-1', locationId: 'loc-main',
-      quantity: '12.5', mutationId: 'express-disp-1', reason: 'order_fulfillment', expectedVersion: 1,
+      quantity: '12.5', mutationId: 'fastify-disp-1', reason: 'order_fulfillment', expectedVersion: 1,
     });
     const replay = await repo.dispatchStock({
       tenantId: 'tenant-alpha', variantId: 'var-1', locationId: 'loc-main',
-      quantity: '12.5', mutationId: 'express-disp-1', reason: 'order_fulfillment',
+      quantity: '12.5', mutationId: 'fastify-disp-1', reason: 'order_fulfillment',
     });
     const beta = await repo.getStockBySku('tenant-beta', 'SKU-SHARED-1', 'loc-main');
     console.log(JSON.stringify({ before, after, replay, beta }));
@@ -209,14 +209,14 @@ import { CanonicalCatalogStockRepository } from './src/infrastructure/canonical/
   }
 })();
 """
-        express_out = _run_node_ts(EXPRESS_REPO, express_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
-        assert Decimal(express_out['before']['quantity']) == Decimal('50')
-        assert express_out['before']['version'] == 1
-        assert Decimal(express_out['after']['quantity']) == Decimal('37.5')
-        assert express_out['after']['version'] == 2
-        assert Decimal(express_out['replay']['quantity']) == Decimal('37.5')
-        assert express_out['replay']['version'] == 2
-        assert express_out['beta'] is None
+        fastify_out = _run_node_ts(FASTIFY_REPO, fastify_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        assert Decimal(fastify_out['before']['quantity']) == Decimal('50')
+        assert fastify_out['before']['version'] == 1
+        assert Decimal(fastify_out['after']['quantity']) == Decimal('37.5')
+        assert fastify_out['after']['version'] == 2
+        assert Decimal(fastify_out['replay']['quantity']) == Decimal('37.5')
+        assert fastify_out['replay']['version'] == 2
+        assert fastify_out['beta'] is None
 
         # 4. Backend 3: GraphQL — read v2, reject stale version=1, receive +7.5 -> 45.0 (v3), verify RLS
         gql_script = r"""
@@ -382,8 +382,8 @@ async def test_slices2_and_3_journals_and_outbox_cross_backend_under_forced_rls(
         finally:
             await engine.dispose()
 
-        # 2. Express: read j-py-1, replay idempotent sourceId, reverse into #2, append outbox seq=2, lease & publish ev-py-1
-        express_script = r"""
+        # 2. Fastify: read j-py-1, replay idempotent sourceId, reverse into #2, append outbox seq=2, lease & publish ev-py-1
+        fastify_script = r"""
 import { Pool } from 'pg';
 import { CanonicalJournalsOutboxRepository } from './src/infrastructure/canonical/CanonicalJournalsOutboxRepository';
 (async () => {
@@ -418,7 +418,7 @@ import { CanonicalJournalsOutboxRepository } from './src/infrastructure/canonica
   }
 })();
 """
-        exp_out = _run_node_ts(EXPRESS_REPO, express_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        exp_out = _run_node_ts(FASTIFY_REPO, fastify_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
         assert exp_out['readJ1']['number'] == 1
         assert exp_out['replay']['id'] == 'j-py-1'
         assert exp_out['rev']['number'] == 2 and exp_out['rev']['reversalOf'] == 'j-py-1'
@@ -583,8 +583,8 @@ async def test_identity_and_rbac_cross_backend_under_forced_rls():
         finally:
             await engine.dispose()
 
-        # 2. Express: read u-alice by mixed-case email, assign second role (-> MULTIPLE), verify RLS isolation
-        express_script = r"""
+        # 2. Fastify: read u-alice by mixed-case email, assign second role (-> MULTIPLE), verify RLS isolation
+        fastify_script = r"""
 import { Pool } from 'pg';
 import { CanonicalIdentityRepository } from './src/infrastructure/canonical/CanonicalIdentityRepository';
 (async () => {
@@ -603,7 +603,7 @@ import { CanonicalIdentityRepository } from './src/infrastructure/canonical/Cano
   }
 })();
 """
-        exp_out = _run_node_ts(EXPRESS_REPO, express_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        exp_out = _run_node_ts(FASTIFY_REPO, fastify_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
         assert exp_out['byEmail']['id'] == 'u-alice' and exp_out['byEmail']['role'] == 'role-editor'
         assert exp_out['projected'] == 'MULTIPLE'
         assert exp_out['canWrite'] is True and exp_out['canAudit'] is True
@@ -681,7 +681,7 @@ echo json_encode([
 
 @pytest.mark.asyncio
 async def test_storage_mode_canonical_http_cross_backend_under_forced_rls():
-    """Verify live STORAGE_MODE=canonical HTTP routers across Python, Express, GraphQL, and PHP on PostgreSQL 16."""
+    """Verify live STORAGE_MODE=canonical HTTP routers across Python, Fastify, GraphQL, and PHP on PostgreSQL 16."""
     admin_dsn = os.getenv('CANONICAL_SCHEMA_TEST_DATABASE_URL')
     if not admin_dsn:
         pytest.skip('Set CANONICAL_SCHEMA_TEST_DATABASE_URL for PostgreSQL shared-storage tests')
@@ -832,8 +832,8 @@ async def test_storage_mode_canonical_http_cross_backend_under_forced_rls():
         finally:
             await dispose_canonical_runtime()
 
-        # 2. Express/Fastify canonicalRoutes over live local HTTP server
-        express_http_script = r"""
+        # 2. Fastify canonicalRoutes over live local HTTP server
+        fastify_http_script = r"""
 import fastify from 'fastify';
 import jwt from 'jsonwebtoken';
 import canonicalRoutes from './src/infrastructure/http/routes/canonical.routes';
@@ -868,8 +868,8 @@ import { closeCanonicalRuntime } from './src/infrastructure/canonical/CanonicalS
 })();
 """
         exp_out = _run_node_ts(
-            EXPRESS_REPO,
-            express_http_script,
+            FASTIFY_REPO,
+            fastify_http_script,
             {
                 'STORAGE_MODE': 'canonical',
                 'CANONICAL_SCHEMA': schema,
@@ -1075,8 +1075,8 @@ async def test_extended_feature_stores_0004_cross_backend_under_forced_rls():
         finally:
             await engine.dispose()
 
-        # 2. Express: consume 6 units FIFO (4*100 + 2*200 = 800c), partial-receive PO (4/10), read SN-001, verify tenant-beta isolation
-        express_script = r"""
+        # 2. Fastify: consume 6 units FIFO (4*100 + 2*200 = 800c), partial-receive PO (4/10), read SN-001, verify tenant-beta isolation
+        fastify_script = r"""
 import { Pool } from 'pg';
 import { CanonicalExtendedFeaturesRepository } from './src/infrastructure/canonical/CanonicalExtendedFeaturesRepository';
 (async () => {
@@ -1096,7 +1096,7 @@ import { CanonicalExtendedFeaturesRepository } from './src/infrastructure/canoni
   }
 })();
 """
-        exp_out = _run_node_ts(EXPRESS_REPO, express_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
+        exp_out = _run_node_ts(FASTIFY_REPO, fastify_script, {'APP_DSN': app_dsn, 'CANONICAL_SCHEMA': schema})
         assert exp_out['consumed']['totalCostCents'] == 800
         assert len(exp_out['consumed']['allocations']) == 2
         assert exp_out['poPartial']['status'] == 'PARTIALLY_RECEIVED'
@@ -1176,7 +1176,7 @@ echo json_encode([
 
 @pytest.mark.asyncio
 async def test_extended_feature_http_0004_cross_backend_under_forced_rls():
-    """Verify all 17 migration 0004 HTTP routes across Python, Express, GraphQL, and PHP on PostgreSQL 16 under forced RLS."""
+    """Verify all 17 migration 0004 HTTP routes across Python, Fastify, GraphQL, and PHP on PostgreSQL 16 under forced RLS."""
     admin_dsn = os.getenv('CANONICAL_SCHEMA_TEST_DATABASE_URL')
     if not admin_dsn:
         pytest.skip('Set CANONICAL_SCHEMA_TEST_DATABASE_URL for PostgreSQL shared-storage tests')
@@ -1316,8 +1316,8 @@ async def test_extended_feature_http_0004_cross_backend_under_forced_rls():
         finally:
             await dispose_canonical_runtime()
 
-        # 2. Express/Fastify canonicalRoutes: FIFO consume 6 (800c), partial receive PO (4/10), read serial, verify tenant-beta 404
-        express_http_script = r"""
+        # 2. Fastify canonicalRoutes: FIFO consume 6 (800c), partial receive PO (4/10), read serial, verify tenant-beta 404
+        fastify_http_script = r"""
 import fastify from 'fastify';
 import jwt from 'jsonwebtoken';
 import canonicalRoutes from './src/infrastructure/http/routes/canonical.routes';
@@ -1356,8 +1356,8 @@ import { closeCanonicalRuntime } from './src/infrastructure/canonical/CanonicalS
 })();
 """
         exp_out = _run_node_ts(
-            EXPRESS_REPO,
-            express_http_script,
+            FASTIFY_REPO,
+            fastify_http_script,
             {
                 'STORAGE_MODE': 'canonical',
                 'CANONICAL_SCHEMA': schema,

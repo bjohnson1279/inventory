@@ -14,7 +14,7 @@ isolation boundary rather than application filters alone.
    movement and a line in the same transaction.
 
 Every backend is driven through its real entry point with the tenant taken from a verified
-token: PHP's CycleCountController, Express's authMiddleware + cycleCountRouter, GraphQL's
+token: PHP's CycleCountController, Fastify's authMiddleware + cycleCountRouter, GraphQL's
 typeDefs + resolvers, and Python's canonical_router. A backend whose submodule pointer predates
 its canonical cycle-count repository reports as xfailed until the pointer moves.
 """
@@ -33,7 +33,7 @@ from psycopg import sql
 
 from scripts.canonical_schema import run
 from tests.harness.test_canonical_shared_storage import (
-    EXPRESS_REPO,
+    FASTIFY_REPO,
     GQL_REPO,
     PHP_REPO,
     PYTHON_REPO,
@@ -198,7 +198,7 @@ def _tokens(secret: str) -> dict[str, str]:
 
 
 def _summarize_http(out: dict) -> dict:
-    """Reduces the HTTP-shaped driver output shared by Express and Python to the asserted fields."""
+    """Reduces the HTTP-shaped driver output shared by Fastify and Python to the asserted fields."""
     return {
         'spoof_start_status': out['spoofStart']['status'],
         'start_status': out['start']['status'],
@@ -214,7 +214,7 @@ def _summarize_http(out: dict) -> dict:
 
 
 # Runs the real authMiddleware and cycleCountRouter on Fastify, so the tenant comes from the token.
-EXPRESS_DRIVER = r"""
+FASTIFY_DRIVER = r"""
 import fastify from 'fastify';
 import { authMiddleware } from './src/infrastructure/http/middleware/auth';
 import { cycleCountRouter } from './src/infrastructure/http/routes/cycleCount.routes';
@@ -255,14 +255,14 @@ import { closeCanonicalRuntime } from './src/infrastructure/canonical/CanonicalS
 """
 
 
-def _drive_express(store: dict) -> dict:
-    if not (EXPRESS_REPO / 'src/infrastructure/canonical/CanonicalCycleCountRepository.ts').exists():
+def _drive_fastify(store: dict) -> dict:
+    if not (FASTIFY_REPO / 'src/infrastructure/canonical/CanonicalCycleCountRepository.ts').exists():
         pytest.xfail('js-ddd-inventory at this submodule pointer has no canonical cycle-count repository')
-    if not (EXPRESS_REPO / 'node_modules').exists():
+    if not (FASTIFY_REPO / 'node_modules').exists():
         pytest.skip('js-ddd-inventory node_modules not installed')
     secret = f'cc-secret-{uuid.uuid4().hex}'
     tokens = _tokens(secret)
-    out = _run_node_ts(EXPRESS_REPO, EXPRESS_DRIVER, {
+    out = _run_node_ts(FASTIFY_REPO, FASTIFY_DRIVER, {
         'STORAGE_MODE': 'canonical', 'CANONICAL_SCHEMA': store['schema'], 'CANONICAL_DATABASE_URL': store['app_dsn'],
         'JWT_SECRET': secret, 'TOKEN_ALPHA': tokens[ALPHA], 'TOKEN_BETA': tokens[BETA],
     })
@@ -404,7 +404,7 @@ def _drive_python(store: dict) -> dict:
 DRIVERS = {
     'php': _drive_php,
     'python': _drive_python,
-    'express': _drive_express,
+    'fastify': _drive_fastify,
     'gql': _drive_gql,
 }
 

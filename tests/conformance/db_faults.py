@@ -11,7 +11,7 @@ def altered_ledger_payload(api, identifier):
         raise HarnessError('Tamper scenario requires --stack conformance --seed, or explicit CONFORMANCE_DB_FAULTS=1 and a disposable database URL')
     url = os.getenv(f'CONFORMANCE_{api.backend.value.upper()}_DATABASE_URL', '')
     parsed = urlsplit(url)
-    expected = {BackendType.GRAPHQL: 'inventory_gql', BackendType.EXPRESS_REST: 'inventory_express',
+    expected = {BackendType.GRAPHQL: 'inventory_gql', BackendType.FASTIFY_REST: 'inventory_fastify',
         BackendType.PHP_REST: 'inventory_php', BackendType.PYTHON_REST: 'inventory_python'}[api.backend]
     if parsed.scheme not in ('postgresql', 'postgres') or parsed.path != '/' + expected:
         raise HarnessError(f'Tamper scenario requires an explicit disposable {expected} PostgreSQL URL')
