@@ -116,6 +116,7 @@ services:
       - SHOPIFY_API_SECRET=test-shopify-secret
       - COMPLIANCE_PRIVATE_KEY=conformance-only-ledger-key
       - AUTH_RATE_LIMIT_MAX=10000
+      - ALLOW_PUBLIC_SIGNUP=true
     command: >
       php -S 0.0.0.0:8000 -t public
     depends_on:
