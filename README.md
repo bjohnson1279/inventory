@@ -81,6 +81,8 @@ docker compose up -d --build
 
 If you ran the stack before the Express backend was renamed to Fastify, rename `EXPRESS_PORT` to `FASTIFY_PORT` in `.env` and remove the old container once with `docker rm -f inventory-express-backend`. It uses the same port.
 
+Fastify keeps its data in its own database, `inventory_fastify`, on the same Postgres server. It creates the database and its tables on startup. Data that Fastify saved in `inventory_db` before this change stays there and is not copied.
+
 #### Service Endpoints & Port Map
 
 | Container | Service / Architecture | Host Port | In-Container Port | Healthcheck Endpoint |
