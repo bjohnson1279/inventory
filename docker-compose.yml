@@ -243,6 +243,8 @@ services:
       - DB_NAME=inventory_python
       - REDIS_URL=redis://redis:6379/0
       - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in .env to a long random value}
+      # Empty keeps account creation closed
+      - SETUP_TOKEN=${SETUP_TOKEN:-}
       - SHOPIFY_API_SECRET=${SHOPIFY_API_SECRET:-test-shopify-secret}
       - PYTHON_SIDECAR_URL=http://python-sidecar:5000
     # The migration creates missing tables and keeps existing data.
