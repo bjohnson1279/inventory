@@ -83,7 +83,7 @@ If you ran the stack before the Express backend was renamed to Fastify, rename `
 
 GraphQL, Fastify and Python each keep their data in their own database on the same Postgres server: `inventory_gql`, `inventory_fastify` and `inventory_python`. Each database and its tables are created on startup. PHP uses `inventory_db`. The shared canonical tables are also there, and the other three use them. Data that the other three saved in `inventory_db` before this change stays there and is not copied.
 
-GraphQL and Python do not let anyone create an account until you set `SETUP_TOKEN` in `.env` and run `docker compose up -d gql-backend python-backend`. Then send the same value in the `X-Setup-Token` header. GraphQL reads it for its `setup` mutation. For Python:
+GraphQL, PHP and Python do not let anyone create an account until you set `SETUP_TOKEN` in `.env` and run `docker compose up -d gql-backend php-backend python-backend`. Then send the same value in the `X-Setup-Token` header. GraphQL reads it for its `setup` mutation, and PHP for `/api/setup`. For Python:
 
 ```bash
 curl -X POST http://localhost:8001/api/auth/setup \
