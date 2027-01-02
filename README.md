@@ -81,7 +81,7 @@ docker compose up -d --build
 
 If you ran the stack before the Express backend was renamed to Fastify, rename `EXPRESS_PORT` to `FASTIFY_PORT` in `.env` and remove the old container once with `docker rm -f inventory-express-backend`. It uses the same port.
 
-Fastify keeps its data in its own database, `inventory_fastify`, on the same Postgres server. It creates the database and its tables on startup. Data that Fastify saved in `inventory_db` before this change stays there and is not copied.
+GraphQL, Fastify and Python each keep their data in their own database on the same Postgres server: `inventory_gql`, `inventory_fastify` and `inventory_python`. Each database and its tables are created on startup. PHP uses `inventory_db`, where GraphQL and Python also read the shared canonical tables. Data that the other three saved in `inventory_db` before this change stays there and is not copied.
 
 #### Service Endpoints & Port Map
 
