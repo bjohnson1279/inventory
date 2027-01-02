@@ -126,6 +126,8 @@ services:
       - "${FASTIFY_PORT:-5000}:5000"
     environment:
       - DATABASE_URL=postgresql://${POSTGRES_USER:-inventory_user}:${POSTGRES_PASSWORD:-inventory_password}@postgres:5432/inventory_fastify?schema=public
+      # The shared canonical tables stay in the main database
+      - CANONICAL_DATABASE_URL=postgresql://${POSTGRES_USER:-inventory_user}:${POSTGRES_PASSWORD:-inventory_password}@postgres:5432/${POSTGRES_DB:-inventory_db}
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=${POSTGRES_USER:-inventory_user}
