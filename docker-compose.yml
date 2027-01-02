@@ -131,7 +131,7 @@ services:
       - ENCRYPTION_KEY=${ENCRYPTION_KEY:?Set ENCRYPTION_KEY in .env to a long random value}
       - PYTHON_SIDECAR_URL=http://python-sidecar:5000
       - DISABLE_WORKERS=true
-      - FRONTEND_URL=http://localhost:3000,http://localhost:3005,http://localhost:3080
+      - FRONTEND_URL=http://localhost:${CLIENT_PORT:-3000},http://localhost:3000,http://localhost:3005,http://localhost:3080
     # Fastify has its own database because its tables differ from the other backends'.
     # `db push` creates it if needed, and stops startup rather than drop existing data.
     command: sh -c "npx prisma db push && exec node dist/index.js"
