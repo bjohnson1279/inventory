@@ -19,7 +19,7 @@ PHP_RUNTIME_ROUTE_ALIASES = {
 }
 
 # Operations mounted by only one REST backend. Keep exclusions at method + path granularity.
-EXPRESS_ONLY_OPERATIONS = frozenset({
+FASTIFY_ONLY_OPERATIONS = frozenset({
     ("get", "/api/roles"),
     ("post", "/api/roles"),
     ("get", "/api/roles/permissions"),
@@ -141,7 +141,7 @@ def check_openapi_equivalence(
     php_spec: dict,
     *,
     php_path_aliases: dict[str, str] | None = None,
-    express_only: frozenset[tuple[str, str]] = frozenset(),
+    fastify_only: frozenset[tuple[str, str]] = frozenset(),
     php_only: frozenset[tuple[str, str]] = frozenset(),
 ) -> int:
     print("Checking OpenAPI structural equivalence...")
@@ -157,7 +157,7 @@ def check_openapi_equivalence(
     php_operations = {(method, aliases.get(path, path)) for method, path in php_operations}
 
     for label, actual, expected in (
-        ("Express", js_operations - php_operations, express_only),
+        ("Fastify", js_operations - php_operations, fastify_only),
         ("PHP", php_operations - js_operations, php_only),
     ):
         for method, path in sorted(actual - expected):
@@ -171,7 +171,7 @@ def check_openapi_equivalence(
     js_schemas = js_spec.get("components", {}).get("schemas", {}) or {}
     php_schemas = php_spec.get("components", {}).get("schemas", {}) or {}
     if set(js_schemas.keys()) != set(php_schemas.keys()):
-        print("[INFO] Express and PHP define some backend-specific component schemas.")
+        print("[INFO] Fastify and PHP define some backend-specific component schemas.")
     for name in sorted(js_schemas.keys() & php_schemas.keys()):
         js_props = set((js_schemas[name].get("properties") or {}).keys())
         php_props = set((php_schemas[name].get("properties") or {}).keys())
@@ -264,8 +264,8 @@ def check_python_route_parity(
     return 0
 
 
-def extract_express_routes(index_ts_path: str) -> Set[Tuple[str, str]]:
-    """Statically extract (method, normalized_path) pairs from Express/Fastify index.ts and registered route plugins."""
+def extract_fastify_routes(index_ts_path: str) -> Set[Tuple[str, str]]:
+    """Statically extract (method, normalized_path) pairs from Fastify index.ts and registered route plugins."""
     routes: Set[Tuple[str, str]] = set()
     index_file = Path(index_ts_path)
     if not index_file.exists():
@@ -348,20 +348,20 @@ def extract_php_routes(index_php_path: str) -> Set[Tuple[str, str]]:
     return routes
 
 
-def check_express_route_parity(
+def check_fastify_route_parity(
     index_ts_path: str,
     required_routes: Iterable[Tuple[str, str]] = REQUIRED_PYTHON_CANONICAL_ROUTES,
 ) -> int:
-    print("Checking Express/Fastify mounted route parity...")
-    discovered = extract_express_routes(index_ts_path)
+    print("Checking Fastify mounted route parity...")
+    discovered = extract_fastify_routes(index_ts_path)
     if not discovered:
-        print(f"[ERROR] No Express/Fastify routes discovered from {index_ts_path}.")
+        print(f"[ERROR] No Fastify routes discovered from {index_ts_path}.")
         return 1
     missing = sorted(set(required_routes) - discovered)
     if missing:
-        print(f"[ERROR] Missing canonical REST routes in Express/Fastify: {missing}")
+        print(f"[ERROR] Missing canonical REST routes in Fastify: {missing}")
         return 1
-    print(f"[OK] Express/Fastify exposes {len(discovered)} routes; all {len(set(required_routes))} canonical routes verified.")
+    print(f"[OK] Fastify exposes {len(discovered)} routes; all {len(set(required_routes))} canonical routes verified.")
     return 0
 
 
@@ -437,7 +437,7 @@ def main() -> None:
         js_spec,
         php_spec,
         php_path_aliases=PHP_OPENAPI_PATH_ALIASES,
-        express_only=EXPRESS_ONLY_OPERATIONS,
+        fastify_only=FASTIFY_ONLY_OPERATIONS,
         php_only=PHP_ONLY_OPERATIONS,
     )
 
@@ -447,11 +447,11 @@ def main() -> None:
         print(f"[ERROR] Python presentation directory not found: {python_presentation_dir}")
         errors += 1
 
-    express_index = "js-ddd-inventory/src/index.ts"
-    if os.path.isfile(express_index):
-        errors += check_express_route_parity(express_index)
+    fastify_index = "js-ddd-inventory/src/index.ts"
+    if os.path.isfile(fastify_index):
+        errors += check_fastify_route_parity(fastify_index)
     else:
-        print(f"[ERROR] Express entrypoint not found: {express_index}")
+        print(f"[ERROR] Fastify entrypoint not found: {fastify_index}")
         errors += 1
 
     php_index = "php-ddd-inventory/public/index.php"

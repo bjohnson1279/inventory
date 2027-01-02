@@ -9,13 +9,13 @@ Status labels follow the [cross-backend roadmap audit](docs/cross-backend-roadma
 #### 1. Backend Feature & Implementation Parity
 
 • Database Backup & Restore Helpers: Standardized compressed daily/weekly/monthly database snapshot automation
-exists for PostgreSQL in gql-ddd-inventory/infra/db/ but has not been ported to the js-ddd-inventory (Express)
+exists for PostgreSQL in gql-ddd-inventory/infra/db/ but has not been ported to the js-ddd-inventory (Fastify)
 or php-ddd-inventory (Laravel) infrastructure. — **Implemented** (1.1)
 • Kafka & Outbox Worker Integration: The Laravel backend (README.md) features distributed Kafka messaging and
 a dedicated background outbox worker. The TypeScript backends use local listeners / event-emitters or in-memory
 publish-subscribe patterns and need parity for high-scale environments. — **Verified** (1.2)
 • Row-Level Security (RLS): Multi-tenant database RLS is fully configured on PostgreSQL in the Laravel/PHP app, but
-hasn't been adapted for the Express/Prisma and GraphQL/Prisma setups. — **Implemented** (1.3)
+hasn't been adapted for the Fastify/Prisma and GraphQL/Prisma setups. — **Implemented** (1.3)
 
 #### 2. Architecture & Code Health Refactoring
 
@@ -26,7 +26,7 @@ dispatcher pipeline. — **Implemented** (2.1)
 should be updated to a robust community library like ramsey/uuid . — **Implemented** (2.2)
 • Performance Optimization Porting: Several N+1 bottlenecks and spatial/memory allocation issues (like caching
 spread arrays on getters or converting sequential Promise.all fallbacks to batch transactions) have been
-implemented dynamically in Express/Prisma, but need to be systematically audited and ported to the GraphQL and
+implemented dynamically in Fastify/Prisma, but need to be systematically audited and ported to the GraphQL and
 Laravel repository codebases. — **Partial** (2.3): no Python evidence; no shared query-count or latency baseline.
 
 #### 3. Frontend Consolidation
@@ -37,7 +37,7 @@ fully relying on the centralized client remains to be finalized. — **Implement
 
 #### 4. Advanced Domain Features & Observability
 
-• **Distributed Tracing & Observability Parity**: Integrate OpenTelemetry to correlate and trace actions (like stock updates, Kafka outbox events, and accounting mappings) across the GraphQL, Express, PHP, and Python backends. — **Implemented** (4.1)
+• **Distributed Tracing & Observability Parity**: Integrate OpenTelemetry to correlate and trace actions (like stock updates, Kafka outbox events, and accounting mappings) across the GraphQL, Fastify, PHP, and Python backends. — **Implemented** (4.1)
 • **Plug-and-Play Costing Strategies**: Implement a domain-layer strategy pattern to support LIFO and WAC (Weighted Average Cost) costing methods in addition to FIFO. — **Verified** (4.2)
 • **Intelligent Multi-Location Order Routing**: Build a warehouse routing engine optimizing splits, shipping fees, and location distance. — **Implemented** (4.3)
 • **Dynamic Reorder Point (ROP) Tuning**: Implement automated ROP calculations based on sales velocity and lead-time variance. — **Implemented** (4.4)
@@ -69,7 +69,7 @@ fully relying on the centralized client remains to be finalized. — **Implement
 
 #### 8. Cross-Backend Conformance & Developer Experience
 
-• **Polyglot Cross-Backend Conformance Test Suite**: Unified black-box integration test runner verifying 100% functional and behavioral parity across GraphQL, Express REST, PHP REST, and Python REST backends. — **Verified** (8.1)
+• **Polyglot Cross-Backend Conformance Test Suite**: Unified black-box integration test runner verifying 100% functional and behavioral parity across GraphQL, Fastify REST, PHP REST, and Python REST backends. — **Verified** (8.1)
 • **Automated OpenAPI & GraphQL Schema Specification Synchronizer**: Automated generator and schema linting tool keeping OpenAPI 3.0 specs and GraphQL IDL definitions in sync with zero drift. — **Verified** (8.2)
 
 #### 9. AI & Intelligent Automation

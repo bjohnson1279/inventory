@@ -95,7 +95,7 @@ in an environment must target the same agreed namespace.
 | --- | --- | --- |
 | Identity/catalog | Python identity/catalog/variant links; TS/PHP products and variants | Explicit tenant mapping, duplicate detection, parent/SKU conversion, ID crosswalk, decimal-price-to-cents validation. Preserve hashes and authorization semantics. |
 | Stock | `inventory_items`, `inventories`, `product_locations`, `python_stock` | Resolve tenant and variant/location ownership. Reconcile on-hand/allocated/in-transit and movement history; never sum competing backend snapshots blindly. |
-| Journals | Shared PHP/Express journals, Python financial stores | Preserve source/reversal lineage, currency/method/period rules and normalized cents; reconcile journal counts and debit/credit totals before enabling writes. |
+| Journals | Shared PHP/Fastify journals, Python financial stores | Preserve source/reversal lineage, currency/method/period rules and normalized cents; reconcile journal counts and debit/credit totals before enabling writes. |
 | Events | Incompatible `outbox_events` definitions | Preserve delivery state/lease lineage, quarantine unknown ownership, normalize payloads, reconcile streams/sequences and avoid republishing delivered events. |
 
 Each slice needs a dry-run importer/report, approved ownership mappings,
@@ -174,7 +174,7 @@ writes resume. Do not enable both sets of repositories as independent writers.
 
 ## Docker Compose canonical profile
 
-To run all four backends (`gql-backend`, `express-backend`, `php-backend`, `python-backend`)
+To run all four backends (`gql-backend`, `fastify-backend`, `php-backend`, `python-backend`)
 in `STORAGE_MODE=canonical` against a single shared PostgreSQL 16 database under a
 `NOBYPASSRLS` runtime role, layer `docker-compose.canonical.yml` on top of `docker-compose.yml`:
 

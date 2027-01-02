@@ -17,7 +17,7 @@ isolation boundary rather than application filters alone.
    decide a request twice.
 
 Every backend is driven through its real entry point with the tenant and decider taken from a
-verified token: PHP's CanonicalApprovalController, Express's authMiddleware + approval routes,
+verified token: PHP's CanonicalApprovalController, Fastify's authMiddleware + approval routes,
 GraphQL's typeDefs + resolvers, and Python's canonical_router. A backend whose submodule pointer
 predates its canonical approval repository, or its approver-role check, reports as xfailed until
 the pointer moves.
@@ -36,7 +36,7 @@ from psycopg import sql
 
 from scripts.canonical_schema import run
 from tests.harness.test_canonical_shared_storage import (
-    EXPRESS_REPO,
+    FASTIFY_REPO,
     GQL_REPO,
     PHP_REPO,
     PYTHON_REPO,
@@ -329,7 +329,7 @@ def _drive_php(store: dict) -> dict:
     return _phases(phase)
 
 
-# Shared by the Express and GraphQL drivers: walks the steps, resolving {ref} ids.
+# Shared by the Fastify and GraphQL drivers: walks the steps, resolving {ref} ids.
 NODE_STEP_LOOP = r"""
 async function runSteps(exec: (step: any, token: string, args: any) => Promise<{ status: number; body: any }>) {
   const tokens = JSON.parse(process.env.TOKENS!);
@@ -347,7 +347,7 @@ async function runSteps(exec: (step: any, token: string, args: any) => Promise<{
 """
 
 # Runs the real authMiddleware and approval routes on Fastify, so tenant and decider come from the token.
-EXPRESS_DRIVER = r"""
+FASTIFY_DRIVER = r"""
 import fastify from 'fastify';
 import { authMiddleware } from './src/infrastructure/http/middleware/auth';
 import approvalRoutes from './src/infrastructure/http/routes/approval.routes';
@@ -396,13 +396,13 @@ def _node_env(store: dict, steps: list[dict], prior: dict) -> dict[str, str]:
     }
 
 
-def _drive_express(store: dict) -> dict:
+def _drive_fastify(store: dict) -> dict:
     _require_role_check(
-        EXPRESS_REPO / 'src/infrastructure/canonical/CanonicalApprovalRepository.ts', 'deciderHoldsStepRole', 'js-ddd-inventory'
+        FASTIFY_REPO / 'src/infrastructure/canonical/CanonicalApprovalRepository.ts', 'deciderHoldsStepRole', 'js-ddd-inventory'
     )
-    if not (EXPRESS_REPO / 'node_modules').exists():
+    if not (FASTIFY_REPO / 'node_modules').exists():
         pytest.skip('js-ddd-inventory node_modules not installed')
-    return _phases(lambda steps, prior: _run_node_ts(EXPRESS_REPO, EXPRESS_DRIVER, _node_env(store, steps, prior)))
+    return _phases(lambda steps, prior: _run_node_ts(FASTIFY_REPO, FASTIFY_DRIVER, _node_env(store, steps, prior)))
 
 
 # Executes the real typeDefs and resolvers; the auth context is built from a verified token as in
@@ -550,7 +550,7 @@ def _drive_python(store: dict) -> dict:
 DRIVERS = {
     'php': _drive_php,
     'python': _drive_python,
-    'express': _drive_express,
+    'fastify': _drive_fastify,
     'gql': _drive_gql,
 }
 

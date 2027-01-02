@@ -285,7 +285,7 @@ jobs:
       - name: Install Python dependencies
         run: python -m pip install -r database/requirements.txt -r python-ddd-inventory/requirements.txt pytest pytest-asyncio
 
-      - name: Install Express dependencies
+      - name: Install Fastify dependencies
         working-directory: js-ddd-inventory
         run: npm ci
 

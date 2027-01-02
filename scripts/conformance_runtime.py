@@ -7,16 +7,16 @@ import httpx
 
 class BackendType(str, Enum):
     GRAPHQL = 'gql'
-    EXPRESS_REST = 'express'
+    FASTIFY_REST = 'fastify'
     PHP_REST = 'php'
     PYTHON_REST = 'python'
 
 BACKENDS = tuple(BackendType)
 CONFORMANCE_URLS = {BackendType.GRAPHQL: 'http://127.0.0.1:5040/graphql',
-    BackendType.EXPRESS_REST: 'http://127.0.0.1:5050', BackendType.PHP_REST: 'http://127.0.0.1:5080',
+    BackendType.FASTIFY_REST: 'http://127.0.0.1:5050', BackendType.PHP_REST: 'http://127.0.0.1:5080',
     BackendType.PYTHON_REST: 'http://127.0.0.1:5081'}
 ENV_URLS = {BackendType.GRAPHQL: ('GRAPHQL_URL', 'http://localhost:4000'),
-    BackendType.EXPRESS_REST: ('EXPRESS_REST_URL', 'http://localhost:5000'),
+    BackendType.FASTIFY_REST: ('FASTIFY_REST_URL', 'http://localhost:5000'),
     BackendType.PHP_REST: ('PHP_REST_URL', 'http://localhost:8000'),
     BackendType.PYTHON_REST: ('PYTHON_REST_URL', 'http://localhost:8001')}
 SETUP_QUERY = '''mutation($orgName:String!,$tenantId:ID!,$adminName:String!,$adminEmail:String!,$adminPassword:String!){
@@ -63,7 +63,7 @@ def check_health(client, backend, url):
         if value.get('status') not in ('ok', 'healthy'):
             raise HarnessError(f'{backend.value}: health status is not healthy')
         service = value.get('service')
-        expected = {BackendType.GRAPHQL: 'gql-ddd-inventory', BackendType.EXPRESS_REST: 'js-ddd-inventory',
+        expected = {BackendType.GRAPHQL: 'gql-ddd-inventory', BackendType.FASTIFY_REST: 'js-ddd-inventory',
             BackendType.PHP_REST: 'php-ddd-inventory', BackendType.PYTHON_REST: 'python-ddd-inventory'}
         if service and service not in (expected[backend], backend.value):
             raise HarnessError(f'{backend.value}: health belongs to a different service; check the configured backend URL')

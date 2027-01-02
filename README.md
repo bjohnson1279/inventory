@@ -23,7 +23,7 @@ The system models a complex warehouse inventory domain featuring multi-tenancy, 
                        v                         v                         v
             +--------------------+    +--------------------+    +--------------------+    +--------------------+
             |  gql-ddd-inventory |    |  js-ddd-inventory  |    |  php-ddd-inventory |    |python-ddd-inventory|
-            |  (GraphQL / TS)    |    |  (Express REST / TS|    |  (Hexagonal / PHP) |    |  (FastAPI / Python)|
+            |  (GraphQL / TS)    |    |  (Fastify REST / TS|    |  (Hexagonal / PHP) |    |  (FastAPI / Python)|
             +----------+---------+    +----------+---------+    +----------+---------+    +----------+---------+
                        |                         |                         |
                        +-------------------------+-------------------------+
@@ -44,7 +44,7 @@ This parent repository links five standalone Git repositories as submodules:
 | Submodule | Technology Stack | Architecture Pattern | Key Features |
 | :--- | :--- | :--- | :--- |
 | **[gql-ddd-inventory](https://github.com/bjohnson1279/gql-ddd-inventory)** | TypeScript, Node.js, Express, Apollo Server, Prisma, PostgreSQL | Layered DDD / Subgraph Federation | GraphQL API, Apollo Federation v2, Prisma ORM |
-| **[js-ddd-inventory](https://github.com/bjohnson1279/js-ddd-inventory)** | TypeScript, Node.js, Express, Prisma, PostgreSQL | Bounded Context DDD | REST API, Bounded Context module structure |
+| **[js-ddd-inventory](https://github.com/bjohnson1279/js-ddd-inventory)** | TypeScript, Node.js, Fastify, Prisma, PostgreSQL | Bounded Context DDD | REST API, Bounded Context module structure |
 | **[php-ddd-inventory](https://github.com/bjohnson1279/php-ddd-inventory)** | PHP 8.2, Eloquent ORM, TimescaleDB, Mosquitto MQTT | Hexagonal (Ports & Adapters) | Pure PHP Hexagonal architecture, TimescaleDB ledgers |
 | **[python-ddd-inventory](https://github.com/bjohnson1279/python-ddd-inventory)** | Python 3.11, FastAPI, SQLAlchemy | Layered DDD | High-performance Python backend with async FastAPI |
 | **[react-ddd-inventory-client](https://github.com/bjohnson1279/react-ddd-inventory-client)** | React, TypeScript, Vite, TailwindCSS | SPA Client | Multi-backend admin dashboard & developer panels |
@@ -79,13 +79,15 @@ To build and start all 8 containers simultaneously (4 Backends, React Frontend, 
 docker compose up -d --build
 ```
 
+If you ran the stack before the Express backend was renamed to Fastify, rename `EXPRESS_PORT` to `FASTIFY_PORT` in `.env` and remove the old container once with `docker rm -f inventory-express-backend`. It uses the same port.
+
 #### Service Endpoints & Port Map
 
 | Container | Service / Architecture | Host Port | In-Container Port | Healthcheck Endpoint |
 | :--- | :--- | :--- | :--- | :--- |
 | **`inventory-react-client`** | React 19 Frontend SPA (Nginx) | `http://localhost:3000` | `80` | `GET /` |
 | **`inventory-gql-backend`** | GraphQL TypeScript (Apollo Server) | `http://localhost:4000` | `4000` | `GET /health` |
-| **`inventory-express-backend`** | Express / Fastify TypeScript REST | `http://localhost:5000` | `5000` | `GET /health` |
+| **`inventory-fastify-backend`** | Fastify TypeScript REST | `http://localhost:5000` | `5000` | `GET /health` |
 | **`inventory-php-backend`** | PHP 8.2 Hexagonal REST (TimescaleDB) | `http://localhost:8000` | `8000` | `GET /health` |
 | **`inventory-python-backend`** | Python 3.11 FastAPI REST | `http://localhost:8001` | `8000` | `GET /health` |
 | **`inventory-python-sidecar`** | Python AI/FastAPI (3D Slotting) | `http://localhost:5005` | `5000` | `GET /health` |
@@ -121,7 +123,7 @@ The conformance suite verifies:
 
 ## 📑 Core Documentation
 
-* 📜 **[Architecture Summary](ARCHITECTURE_SUMMARY.md)**: In-depth comparison of the DDD patterns used across GraphQL, Express, PHP, and Python backends.
+* 📜 **[Architecture Summary](ARCHITECTURE_SUMMARY.md)**: In-depth comparison of the DDD patterns used across GraphQL, Fastify, PHP, and Python backends.
 * 🗺️ **[Feature Roadmap](roadmap.md)**: Active and completed features across domain components, resilience patterns, and AI automation.
 
 ---

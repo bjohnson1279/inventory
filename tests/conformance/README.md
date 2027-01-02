@@ -12,7 +12,7 @@ Run from the repository root. Install the harness dependencies:
 python -m pip install -r tests/conformance/requirements.txt
 ```
 
-Set `GRAPHQL_URL`, `EXPRESS_REST_URL`, `PHP_REST_URL` and `PYTHON_REST_URL` for
+Set `GRAPHQL_URL`, `FASTIFY_REST_URL`, `PHP_REST_URL` and `PYTHON_REST_URL` for
 your disposable backend instances. Defaults are localhost ports 4000, 5000,
 8000 and 8001. `GRAPHQL_URL` must name the GraphQL endpoint; health probes use
 its origin's `/health`, rather than treating any successful root page as health.
@@ -59,8 +59,8 @@ Tamper detection temporarily changes one owned compliance-ledger payload and
 restores it in `finally`, then verifies that the backend accepts the restored
 chain. `--stack conformance` supplies the four disposable database URLs and enables
 this fault. Configured stacks must explicitly set `CONFORMANCE_DB_FAULTS=1` and
-`CONFORMANCE_{GQL,EXPRESS,PHP,PYTHON}_DATABASE_URL` as applicable. Database names must
-match `inventory_gql`, `inventory_express`, `inventory_php` or `inventory_python`.
+`CONFORMANCE_{GQL,FASTIFY,PHP,PYTHON}_DATABASE_URL` as applicable. Database names must
+match `inventory_gql`, `inventory_fastify`, `inventory_php` or `inventory_python`.
 The PostgreSQL driver is included in the harness requirements. No tamper scenario
 is silently skipped when this configuration or a ledger API is missing.
 
@@ -78,7 +78,7 @@ The Compose stack creates a separate database for each backend, applies PHP
 initialization only to its database, initializes the two Prisma schemas and runs
 Python's explicit migration before starting its API. The Python image includes
 migration scripts. PostgreSQL readiness checks its TCP listener, so API startup
-waits for initialization to finish. Express's runtime includes OpenSSL for Prisma
+waits for initialization to finish. Fastify's runtime includes OpenSSL for Prisma
 and receives a test-only encryption key. PHP builds its code and Composer
 dependencies into the image; this stack does not mount host `vendor` files.
 Development setup and public Python bootstrap are enabled
@@ -94,11 +94,11 @@ docker compose --project-name inventory-conformance-check --env-file tests/confo
 ```
 
 For a host smoke run, first build/start only the six test services, then use the
-conformance profile. It targets GraphQL 5040 (`/graphql`), Express 5050, PHP 5080
+conformance profile. It targets GraphQL 5040 (`/graphql`), Fastify 5050, PHP 5080
 and Python 5081, leaving development ports 4000/5000/8000/8001 alone:
 
 ```powershell
-docker compose --project-name inventory-conformance-check --env-file tests/conformance/compose.env -f docker-compose.conformance.yml up -d --build postgres redis gql-backend express-backend php-backend python-backend
+docker compose --project-name inventory-conformance-check --env-file tests/conformance/compose.env -f docker-compose.conformance.yml up -d --build postgres redis gql-backend fastify-backend php-backend python-backend
 $env:CONFORMANCE_ADMIN_PASSWORD = 'conformance-test-password'
 python scripts/run_conformance.py --seed --suite smoke --stack conformance
 ```

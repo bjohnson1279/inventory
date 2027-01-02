@@ -61,13 +61,13 @@ services:
       retries: 10
       start_period: 120s
 
-  express-backend:
+  fastify-backend:
     build:
       context: ./js-ddd-inventory
     ports:
-      - "${EXPRESS_PORT:-5050}:5000"
+      - "${FASTIFY_PORT:-5050}:5000"
     environment:
-      - DATABASE_URL=postgresql://inventory_user:inventory_password@postgres:5432/inventory_express?schema=public
+      - DATABASE_URL=postgresql://inventory_user:inventory_password@postgres:5432/inventory_fastify?schema=public
       - NODE_ENV=development
       - JWT_SECRET=test-jwt-secret
       - SHOPIFY_API_SECRET=test-shopify-secret
@@ -172,19 +172,19 @@ services:
     environment:
       - PYTHONPATH=/app
       - GRAPHQL_URL=http://gql-backend:4000
-      - EXPRESS_REST_URL=http://express-backend:5000
+      - FASTIFY_REST_URL=http://fastify-backend:5000
       - PHP_REST_URL=http://php-backend:8000
       - PYTHON_REST_URL=http://python-backend:8000
       - CONFORMANCE_ADMIN_PASSWORD=conformance-test-password
       - CONFORMANCE_DB_FAULTS=1
       - CONFORMANCE_GQL_DATABASE_URL=postgresql://inventory_user:inventory_password@postgres:5432/inventory_gql
-      - CONFORMANCE_EXPRESS_DATABASE_URL=postgresql://inventory_user:inventory_password@postgres:5432/inventory_express
+      - CONFORMANCE_FASTIFY_DATABASE_URL=postgresql://inventory_user:inventory_password@postgres:5432/inventory_fastify
       - CONFORMANCE_PHP_DATABASE_URL=postgresql://inventory_user:inventory_password@postgres:5432/inventory_php
       - CONFORMANCE_PYTHON_DATABASE_URL=postgresql://inventory_user:inventory_password@postgres:5432/inventory_python
     depends_on:
       gql-backend:
         condition: service_healthy
-      express-backend:
+      fastify-backend:
         condition: service_healthy
       php-backend:
         condition: service_healthy

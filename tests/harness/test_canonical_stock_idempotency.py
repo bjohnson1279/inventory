@@ -36,7 +36,7 @@ from psycopg import sql
 
 from scripts.canonical_schema import run
 from tests.harness.test_canonical_shared_storage import (
-    EXPRESS_REPO,
+    FASTIFY_REPO,
     GQL_REPO,
     PHP_REPO,
     PYTHON_REPO,
@@ -221,7 +221,7 @@ async function runSteps(exec: (step: any, token: string) => Promise<any>) {
 }
 """
 
-EXPRESS_DRIVER = r"""
+FASTIFY_DRIVER = r"""
 import fastify from 'fastify';
 import { authMiddleware } from './src/infrastructure/http/middleware/auth';
 import canonicalRoutes from './src/infrastructure/http/routes/canonical.routes';
@@ -423,11 +423,11 @@ def _drive_node(repo, driver: str, store: dict) -> dict:
     return {**first, **raced, **_run_node_ts(repo, driver, _env(store, PHASE_TWO))}
 
 
-def _drive_express(store: dict) -> dict:
-    _require_handler(EXPRESS_REPO / 'src/infrastructure/canonical/CanonicalStockMutationHandler.ts', 'js-ddd-inventory')
-    if not (EXPRESS_REPO / 'node_modules').exists():
+def _drive_fastify(store: dict) -> dict:
+    _require_handler(FASTIFY_REPO / 'src/infrastructure/canonical/CanonicalStockMutationHandler.ts', 'js-ddd-inventory')
+    if not (FASTIFY_REPO / 'node_modules').exists():
         pytest.skip('js-ddd-inventory node_modules not installed')
-    return _drive_node(EXPRESS_REPO, EXPRESS_DRIVER, store)
+    return _drive_node(FASTIFY_REPO, FASTIFY_DRIVER, store)
 
 
 def _drive_gql(store: dict) -> dict:
@@ -468,7 +468,7 @@ def _drive_php(store: dict) -> dict:
 
 
 DRIVERS = {
-    'express': _drive_express,
+    'fastify': _drive_fastify,
     'gql': _drive_gql,
     'php': _drive_php,
     'python': _drive_python,

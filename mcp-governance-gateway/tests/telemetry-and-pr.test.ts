@@ -88,7 +88,7 @@ describe('OpenTelemetry Observability & PR Explainability', () => {
     });
 
     expect(md).toContain('Automated Governance & Verification Summary');
-    expect(md).toContain('js-ddd-inventory (Express TS)');
+    expect(md).toContain('js-ddd-inventory (Fastify TS)');
     expect(md).toContain('python-ddd-inventory (Python FastAPI)');
     expect(md).toContain('database (Canonical PG16 Schema)');
     expect(md).toContain('#99001');
