@@ -96,6 +96,8 @@ Fastify keeps its data in its own database, `inventory_fastify`, on the same Pos
 | **`inventory-postgres`** | TimescaleDB / PostgreSQL 16 | `localhost:5432` | `5432` | `pg_isready` |
 | **`inventory-redis`** | Redis 7 Cache & Broker | `localhost:6379` | `6379` | `redis-cli ping` |
 
+Postgres and Redis accept connections from this computer only. If you started them before this was added, recreate them with `docker compose up -d postgres redis`. The Postgres data is kept.
+
 To stop all containers:
 ```bash
 docker compose down

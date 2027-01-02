@@ -6,7 +6,8 @@ services:
       POSTGRES_PASSWORD: inventory_password
       POSTGRES_DB: inventory_db
     ports:
-      - "${POSTGRES_PORT:-5034}:5432"
+      # This computer only: its password is written in this file
+      - "127.0.0.1:${POSTGRES_PORT:-5034}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./scripts/conformance-postgres-init.sh:/docker-entrypoint-initdb.d/00-conformance.sh:ro
@@ -23,7 +24,8 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "${REDIS_PORT:-5079}:6379"
+      # This computer only: it has no password
+      - "127.0.0.1:${REDIS_PORT:-5079}:6379"
     networks:
       - conformance-net
     healthcheck:
