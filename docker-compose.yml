@@ -19,11 +19,12 @@ services:
     networks:
       - inventory-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-inventory_user} -d ${POSTGRES_DB:-inventory_db}"]
+      # Over TCP, because Postgres answers on its local socket while first-run scripts still run
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER:-inventory_user} -d ${POSTGRES_DB:-inventory_db}"]
       interval: 5s
       timeout: 5s
       retries: 5
-      start_period: 10s
+      start_period: 60s
 
   # ============================================================================
   # Infrastructure: Redis Cache & Distributed Lock Broker
@@ -75,12 +76,14 @@ services:
     ports:
       - "${GQL_PORT:-4000}:4000"
     environment:
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-inventory_user}:${POSTGRES_PASSWORD:-inventory_password}@postgres:5432/${POSTGRES_DB:-inventory_db}?schema=public
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-inventory_user}:${POSTGRES_PASSWORD:-inventory_password}@postgres:5432/inventory_gql?schema=public
+      # The shared canonical tables stay in the main database
+      - CANONICAL_DATABASE_URL=postgresql://${POSTGRES_USER:-inventory_user}:${POSTGRES_PASSWORD:-inventory_password}@postgres:5432/${POSTGRES_DB:-inventory_db}
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=${POSTGRES_USER:-inventory_user}
       - DB_PASSWORD=${POSTGRES_PASSWORD:-inventory_password}
-      - DB_NAME=${POSTGRES_DB:-inventory_db}
+      - DB_NAME=inventory_gql
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - PORT=4000
@@ -91,6 +94,9 @@ services:
       - ALLOWED_ORIGINS=http://localhost:3000,http://localhost:3005,http://localhost:3080
     volumes:
       - ./gql-ddd-inventory/src:/usr/src/app/src
+    # GraphQL has its own database because its tables differ from the other backends'.
+    # `db push` creates it if needed, and stops startup rather than drop existing data.
+    command: sh -c "npx prisma db push && exec npm start"
     depends_on:
       postgres:
         condition: service_healthy
@@ -105,7 +111,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
-      start_period: 30s
+      start_period: 120s
 
   # ============================================================================
   # Backend 2: Fastify / TypeScript REST (Prisma ORM)
@@ -192,6 +198,28 @@ services:
       start_period: 30s
 
   # ============================================================================
+  # Creates the Python backend's own database if it is missing, then exits.
+  # Python has its own database because its tables differ from the other backends'.
+  # ============================================================================
+  python-database:
+    image: timescale/timescaledb:latest-pg16
+    container_name: inventory-python-database
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:-inventory_user}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-inventory_password}
+      PGDATABASE: ${POSTGRES_DB:-inventory_db}
+    entrypoint: ["sh", "-c"]
+    command:
+      - psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'inventory_python'" | grep -q 1 || createdb inventory_python
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - inventory-net
+
+  # ============================================================================
   # Backend 4: Python FastAPI REST (SQLAlchemy Async + Layered DDD)
   # ============================================================================
   python-backend:
@@ -203,19 +231,25 @@ services:
     ports:
       - "${PYTHON_PORT:-8001}:8000"
     environment:
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-inventory_user}:${POSTGRES_PASSWORD:-inventory_password}@postgres:5432/${POSTGRES_DB:-inventory_db}
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-inventory_user}:${POSTGRES_PASSWORD:-inventory_password}@postgres:5432/inventory_python
+      # The shared canonical tables stay in the main database
+      - CANONICAL_DATABASE_URL=postgresql://${POSTGRES_USER:-inventory_user}:${POSTGRES_PASSWORD:-inventory_password}@postgres:5432/${POSTGRES_DB:-inventory_db}
       - DB_HOST=postgres
       - DB_PORT=5432
       - DB_USER=${POSTGRES_USER:-inventory_user}
       - DB_PASSWORD=${POSTGRES_PASSWORD:-inventory_password}
-      - DB_NAME=${POSTGRES_DB:-inventory_db}
+      - DB_NAME=inventory_python
       - REDIS_URL=redis://redis:6379/0
       - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in .env to a long random value}
       - SHOPIFY_API_SECRET=${SHOPIFY_API_SECRET:-test-shopify-secret}
       - PYTHON_SIDECAR_URL=http://python-sidecar:5000
+    # The migration creates missing tables and keeps existing data.
+    command: sh -c "python -m scripts.migrate_identity_catalog && exec uvicorn src.presentation.main:app --host 0.0.0.0 --port 8000"
     depends_on:
       postgres:
         condition: service_healthy
+      python-database:
+        condition: service_completed_successfully
       python-sidecar:
         condition: service_healthy
     networks:
