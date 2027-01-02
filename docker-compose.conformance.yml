@@ -48,6 +48,7 @@ services:
       - REDIS_PORT=6379
       - PORT=4000
       - TS_NODE_TRANSPILE_ONLY=1
+      - ALLOW_PUBLIC_SIGNUP=true
     command: sh -c "npx prisma db push && npm start"
     depends_on:
       postgres:

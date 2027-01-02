@@ -88,6 +88,8 @@ services:
       - REDIS_PORT=6379
       - PORT=4000
       - JWT_SECRET=${JWT_SECRET:?Set JWT_SECRET in .env to a long random value}
+      # Empty keeps account creation closed
+      - SETUP_TOKEN=${SETUP_TOKEN:-}
       - TENANT_ENCRYPTION_KEY=${TENANT_ENCRYPTION_KEY:?Set TENANT_ENCRYPTION_KEY in .env to a long random value}
       - SHOPIFY_API_SECRET=${SHOPIFY_API_SECRET:-test-shopify-secret}
       - PYTHON_SIDECAR_URL=http://python-sidecar:5000
